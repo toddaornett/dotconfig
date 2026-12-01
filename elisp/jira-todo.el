@@ -76,7 +76,16 @@ prints ids for the channels you follow)."
 
 (defcustom jira-todo-git-directory
   (or (getenv "JIRA_TODO_GIT_DIRECTORY") "~/Projects")
-  "Directory for creating git branch from todo."
+  "Directory for creating git branch from todo.
+When `jira-todo-fetch' is called with a prefix argument, this is the
+repository a new worktree is added to; see `jira-todo-worktree-path'."
+  :type 'string
+  :group 'jira-todo)
+
+(defcustom jira-todo-worktree-root-name "worktree"
+  "Name of the directory that holds worktrees, beside the repository.
+For the repository ~/dev/Phoenix and branch KEY_slug the worktree is
+~/dev/<this>/Phoenix/KEY_slug."
   :type 'string
   :group 'jira-todo)
 
@@ -506,30 +515,45 @@ placeholder is a markdown link, `[PR-TBD](PR-TBD)', so
     (format "%s\n" jira-todo--teams-heredoc-delimiter)
     (format "#+end_src\n")))
 
-(defun jira-todo--format-output (data)
-  "Format `org-mode' TODO and message from parsed JIRA DATA.
-Also copies the prompt block via `caveman-copy-region'."
-  (let* ((key             (format "%s" (alist-get 'key data)))
-          (fields          (alist-get 'fields data))
-          (summary         (format "%s" (alist-get 'summary fields)))
-          (url             (jira-todo--key-to-browse-url key))
-          (clean-summary   (replace-regexp-in-string "\\[[A-Z]+\\][ ]*" "" summary))
-          (branch-base     (replace-regexp-in-string "['’]s\\b" "" clean-summary))
+(defun jira-todo--data-key (data)
+  "Return the JIRA key of parsed JIRA DATA as a string."
+  (format "%s" (alist-get 'key data)))
+
+(defun jira-todo--data-clean-summary (data)
+  "Return the summary of parsed JIRA DATA without bracketed prefixes."
+  (replace-regexp-in-string
+    "\\[[A-Z]+\\][ ]*" ""
+    (format "%s" (alist-get 'summary (alist-get 'fields data)))))
+
+(defun jira-todo--branch-name (key clean-summary)
+  "Return the branch name for KEY and CLEAN-SUMMARY, e.g. KEY_fix-cache."
+  (let* ((branch-base     (replace-regexp-in-string "['’]s\\b" "" clean-summary))
           (branch-words    (replace-regexp-in-string "[^A-Za-z0-9]+" "-" branch-base))
           (branch-compact  (replace-regexp-in-string "-+" "-" branch-words))
           (branch-trimmed  (replace-regexp-in-string "-+$" "" branch-compact))
-          (branch-summ     (downcase branch-trimmed))
-          (branch          (git-tools-normalize-branch-name
-                             (format "%s_%s" key branch-summ)))
+          (branch-summ     (downcase branch-trimmed)))
+    (git-tools-normalize-branch-name
+      (format "%s_%s" key branch-summ))))
+
+(defun jira-todo--format-output (data &optional git-directory)
+  "Format `org-mode' TODO and message from parsed JIRA DATA.
+GIT-DIRECTORY is written as the Git Directory field and named in the
+prompt; it defaults to `jira-todo-git-directory'.
+Also copies the prompt block via `caveman-copy-region'."
+  (let* ((key             (jira-todo--data-key data))
+          (url             (jira-todo--key-to-browse-url key))
+          (clean-summary   (jira-todo--data-clean-summary data))
+          (branch          (jira-todo--branch-name key clean-summary))
+          (git-directory   (or git-directory jira-todo-git-directory))
           (output
             (concat
               (format "*** TODO CR: %s %s\n" key clean-summary)
               (format "JIRA: [[%s][%s]]\n" url key)
               (format "Branch: %s\n" branch)
-              (format "Git Directory: %s\n" jira-todo-git-directory)
+              (format "Git Directory: %s\n" git-directory)
               (format "Prompt:\n")
               (format "--begin--\n")
-              (format "Under the %s directory in my current branch %s" jira-todo-git-directory branch)
+              (format "Under the %s directory in my current branch %s" git-directory branch)
               (format " please implement the JIRA at %s " url)
               (format "and amend commit the change to my existing commit with this same ticket.\n")
               (format "--end--\n")
@@ -591,9 +615,429 @@ buffer is in `org-mode', because TEXT is inserted as a heading."
     (evil-force-normal-state))
   text)
 
-(defun jira-todo--insert-output (data)
-  "Insert formatted `org-mode' TODO for JIRA DATA at point in the current buffer."
-  (let ((output (jira-todo--format-output data)))
+(defconst jira-todo--worktree-log-buffer "*jira-todo-worktree*"
+  "Buffer that logs the git commands run to set up worktrees.")
+
+(defun jira-todo--worktree-log (dir args &optional output)
+  "Log git ARGS run in DIR, with OUTPUT, to `jira-todo--worktree-log-buffer'."
+  (with-current-buffer (get-buffer-create jira-todo--worktree-log-buffer)
+    (goto-char (point-max))
+    (insert (format "[%s] (cd %s && git %s)\n"
+              (format-time-string "%F %T")
+              (abbreviate-file-name dir)
+              (mapconcat #'shell-quote-argument args " ")))
+    (when (and output (not (string-empty-p output)))
+      (insert output "\n"))))
+
+(defun jira-todo--git (dir &rest args)
+  "Run git ARGS in DIR synchronously.
+Return (STATUS . STDOUT) with STDOUT trimmed; stderr is discarded."
+  (let ((default-directory (file-name-as-directory dir)))
+    (with-temp-buffer
+      (let ((status (apply #'call-process "git" nil (list t nil) nil args)))
+        (cons status (string-trim (buffer-string)))))))
+
+(defun jira-todo--git-ok-p (dir &rest args)
+  "Return non-nil if git ARGS exit 0 in DIR."
+  (zerop (car (apply #'jira-todo--git dir args))))
+
+(defun jira-todo--git-checked (dir &rest args)
+  "Run git ARGS in DIR, logging them, and signal unless they exit 0."
+  (let ((default-directory (file-name-as-directory dir)))
+    (with-temp-buffer
+      (let ((status (apply #'call-process "git" nil t nil args))
+             (output (string-trim (buffer-string))))
+        (jira-todo--worktree-log dir args output)
+        (unless (zerop status)
+          (error "Command git %s failed in %s: %s"
+            (string-join args " ") (abbreviate-file-name dir) output))
+        output))))
+
+(defun jira-todo--git-async (dir args callback)
+  "Run git ARGS in DIR without blocking, then call CALLBACK.
+CALLBACK receives OK (non-nil when git exited 0) and the combined
+output.  Credential prompts are disabled so a fetch cannot hang."
+  (let* ((default-directory (file-name-as-directory dir))
+          (process-environment (cons "GIT_TERMINAL_PROMPT=0"
+                                 process-environment))
+          (buf (generate-new-buffer " *jira-todo-git*")))
+    (make-process
+      :name "jira-todo-git"
+      :buffer buf
+      :command (cons "git" args)
+      :connection-type 'pipe
+      :noquery t
+      :sentinel
+      (lambda (proc _event)
+        (when (memq (process-status proc) '(exit signal))
+          (let ((ok (and (eq (process-status proc) 'exit)
+                      (zerop (process-exit-status proc))))
+                 (output (with-current-buffer buf
+                           (string-trim (buffer-string)))))
+            (kill-buffer buf)
+            (jira-todo--worktree-log dir args output)
+            (condition-case err
+              (funcall callback ok output)
+              (error
+                (message "jira-todo: worktree setup failed: %s"
+                  (error-message-string err))))))))))
+
+(defun jira-todo--worktree-list (repo)
+  "Return the worktrees of REPO as plists (:path :branch :prunable).
+The main worktree comes first."
+  (let ((result (jira-todo--git repo "worktree" "list" "--porcelain"))
+         worktrees current)
+    (when (zerop (car result))
+      (dolist (line (split-string (cdr result) "\n"))
+        (cond
+          ((string-prefix-p "worktree " line)
+            (when current (push current worktrees))
+            (setq current (list :path (substring line 9))))
+          ((string-prefix-p "branch refs/heads/" line)
+            (setq current (plist-put current :branch (substring line 18))))
+          ((string-prefix-p "prunable" line)
+            (setq current (plist-put current :prunable t)))))
+      (when current (push current worktrees)))
+    (nreverse worktrees)))
+
+(defun jira-todo--repo-main-worktree (dir)
+  "Return the main working tree of the git repository containing DIR, or nil.
+DIR may be a subdirectory or a linked worktree of the repository."
+  (when (and (stringp dir) (file-directory-p (expand-file-name dir)))
+    (when-let* ((main (car (jira-todo--worktree-list (expand-file-name dir)))))
+      (directory-file-name (plist-get main :path)))))
+
+(defun jira-todo--worktree-subdir (branch)
+  "Return a single directory name for BRANCH (no slashes or leading dots)."
+  (replace-regexp-in-string
+    "\\`\\.+" ""
+    (replace-regexp-in-string "[/\\:[:space:]]+" "-" branch)))
+
+(defun jira-todo-worktree-path (repo branch)
+  "Return the worktree directory for BRANCH of the repository REPO.
+It is PARENT/`jira-todo-worktree-root-name'/NAME/BRANCH, where REPO is
+PARENT/NAME, so for ~/dev/Phoenix and ENG-1_fix it is
+~/dev/worktree/Phoenix/ENG-1_fix.  A `/' in BRANCH becomes `-'."
+  (let* ((repo (directory-file-name (expand-file-name repo)))
+          (parent (file-name-directory repo)))
+    (expand-file-name
+      (jira-todo--worktree-subdir branch)
+      (expand-file-name
+        (file-name-nondirectory repo)
+        (expand-file-name jira-todo-worktree-root-name parent)))))
+
+(defun jira-todo--same-path-p (a b)
+  "Return non-nil if paths A and B name the same directory."
+  (or (string= (directory-file-name (file-truename (expand-file-name a)))
+        (directory-file-name (file-truename (expand-file-name b))))
+    (and (file-exists-p a) (file-exists-p b) (file-equal-p a b))))
+
+(defcustom jira-todo-ls-remote-timeout 10
+  "Seconds to wait for `git ls-remote' when checking whether a branch exists.
+When it times out or fails, only local refs are used."
+  :type 'number
+  :group 'jira-todo)
+
+(defun jira-todo--remote-has-branch-p (dir branch)
+  "Return non-nil if origin has BRANCH, asking it with `git ls-remote'.
+Runs in DIR with credential prompts disabled and gives up after
+`jira-todo-ls-remote-timeout' seconds; failure or a timeout is nil."
+  (let* ((default-directory (file-name-as-directory dir))
+          (process-environment
+            (append (list "GIT_TERMINAL_PROMPT=0")
+              (unless (getenv "GIT_SSH_COMMAND")
+                (list "GIT_SSH_COMMAND=ssh -o BatchMode=yes"))
+              process-environment))
+          (buf (generate-new-buffer " *jira-todo-ls-remote*"))
+          (proc (make-process
+                  :name "jira-todo-ls-remote" :buffer buf
+                  :command (list "git" "ls-remote" "--heads" "origin"
+                             (concat "refs/heads/" branch))
+                  :connection-type 'pipe :noquery t
+                  :stderr (get-buffer-create " *jira-todo-ls-remote-err*")
+                  :sentinel #'ignore))
+          (deadline (+ (float-time) jira-todo-ls-remote-timeout)))
+    (unwind-protect
+      (progn
+        (while (and (process-live-p proc) (< (float-time) deadline))
+          (accept-process-output proc 0.1))
+        (and (not (process-live-p proc))
+          (zerop (process-exit-status proc))
+          (with-current-buffer buf
+            (string-match-p (regexp-quote (concat "refs/heads/" branch))
+              (buffer-string)))
+          t))
+      (when (process-live-p proc) (delete-process proc))
+      (kill-buffer buf)
+      (when-let* ((err (get-buffer " *jira-todo-ls-remote-err*")))
+        (kill-buffer err)))))
+
+(defun jira-todo--branch-state (repo branch)
+  "Return where BRANCH exists for the git repository REPO.
+A plist with :checked-out (the path of a live worktree, possibly the
+main one, that has BRANCH checked out, else nil), :local (refs/heads
+exists) and :remote (origin has it: refs/remotes/origin/BRANCH, or
+`jira-todo--remote-has-branch-p' when there is no local branch)."
+  (let* ((worktrees (jira-todo--worktree-list repo))
+          (checked-out (cl-find-if
+                         (lambda (w) (and (equal (plist-get w :branch) branch)
+                                       (not (plist-get w :prunable))))
+                         worktrees))
+          (local (jira-todo--git-ok-p repo "show-ref" "--verify" "--quiet"
+                   (concat "refs/heads/" branch)))
+          (remote (or (jira-todo--git-ok-p repo "show-ref" "--verify" "--quiet"
+                        (concat "refs/remotes/origin/" branch))
+                    (and (not local)
+                      (jira-todo--remote-has-branch-p repo branch)))))
+    (list :checked-out (and checked-out (plist-get checked-out :path))
+      :local local :remote remote
+      :prune (cl-some (lambda (w) (plist-get w :prunable)) worktrees))))
+
+(defun jira-todo--existing-branch-plan (dir branch)
+  "Return a plist for switching to an existing BRANCH in DIR, or nil.
+Nil when DIR is not a git repository or BRANCH does not exist
+locally or on origin.  Keys: :repo (main worktree), :path (where
+BRANCH is or will be checked out), :branch and :action, one of
+`here' (already checked out in :repo), `elsewhere' (checked out in
+another worktree at :path), `local' (`git switch BRANCH') or `remote'
+\(`git switch --track origin/BRANCH' after fetching it)."
+  (when-let* ((repo (jira-todo--repo-main-worktree dir)))
+    (let* ((state (jira-todo--branch-state repo branch))
+            (checked-out (plist-get state :checked-out)))
+      (cond
+        (checked-out
+          (list :repo repo :path checked-out :branch branch
+            :action (if (jira-todo--same-path-p checked-out repo) 'here 'elsewhere)))
+        ((plist-get state :local)
+          (list :repo repo :path repo :branch branch :action 'local))
+        ((plist-get state :remote)
+          (list :repo repo :path repo :branch branch :action 'remote))))))
+
+(defun jira-todo-switch-to-existing-branch (plan &optional on-done)
+  "Switch the repository in PLAN to its existing branch without blocking.
+PLAN comes from `jira-todo--existing-branch-plan'.  Nothing is
+created except, for an origin-only branch, the local branch that
+tracks it; no commit is made and nothing is forced, so a dirty
+working tree that blocks the switch is reported, not overwritten.
+ON-DONE, when non-nil, is called with OK and the checkout path."
+  (let* ((repo (plist-get plan :repo))
+          (path (plist-get plan :path))
+          (branch (plist-get plan :branch))
+          (done (lambda (ok fmt &rest args)
+                  (apply #'message (concat "jira-todo: " fmt) args)
+                  (when on-done (funcall on-done ok path))))
+          (switch (lambda (args)
+                    (jira-todo--git-async repo args
+                      (lambda (ok output)
+                        (if ok
+                          (funcall done t "Switched %s to existing branch %s (not created, no empty commit)"
+                            (abbreviate-file-name repo) branch)
+                          (funcall done nil "Could not switch %s to existing branch %s: %s"
+                            (abbreviate-file-name repo) branch output)))))))
+    (pcase (plist-get plan :action)
+      ('here
+        (funcall done t "Already on existing branch %s in %s"
+          branch (abbreviate-file-name repo)))
+      ('elsewhere
+        (funcall done t "Branch %s is checked out in %s; not switching %s"
+          branch (abbreviate-file-name path) (abbreviate-file-name repo)))
+      ('local (funcall switch (list "switch" branch)))
+      ('remote
+        (jira-todo--git-async repo (list "fetch" "origin" branch)
+          (lambda (_fetched fetch-output)
+            (if (not (jira-todo--git-ok-p repo "show-ref" "--verify" "--quiet"
+                       (concat "refs/remotes/origin/" branch)))
+              (funcall done nil "Could not fetch origin/%s: %s" branch fetch-output)
+              (funcall switch (list "switch" "--track"
+                                (concat "origin/" branch))))))))))
+
+(defun jira-todo--worktree-plan (dir branch)
+  "Return a plist describing how to set up BRANCH in a worktree of DIR.
+
+Keys: :repo (main worktree), :path, :branch, :main (main branch
+name), :prune and :action, one of:
+  `reuse'  BRANCH is already checked out at :path; no git changes.
+  `local'  BRANCH exists locally: git worktree add PATH BRANCH.
+  `remote' BRANCH is only on origin: create the local branch tracking
+           origin/BRANCH in a worktree at :path.
+  `new'    BRANCH does not exist: create it from origin/MAIN in a
+           worktree at :path.
+:prune is non-nil when stale worktree entries (whose directory is
+gone) must be pruned before adding the worktree.  Signal a
+`user-error' when DIR is not a git repository or the worktree path is
+taken."
+  (let* ((repo (or (jira-todo--repo-main-worktree dir)
+                 (user-error "Git directory %s is missing or not a git repository"
+                   dir)))
+          (state (jira-todo--branch-state repo branch))
+          (path (jira-todo-worktree-path repo branch))
+          (main (or (git-tools-main-branch-name repo)
+                  (user-error "Could not determine main branch for repo in %s"
+                    repo))))
+    (if-let* ((checked-out (plist-get state :checked-out)))
+      (list :repo repo :path checked-out :branch branch :main main
+        :action 'reuse)
+      (let ((at-path (cl-find-if
+                       (lambda (w) (jira-todo--same-path-p
+                                     (plist-get w :path) path))
+                       (jira-todo--worktree-list repo))))
+        (cond
+          ((and at-path (not (plist-get at-path :prunable)))
+            (user-error "%s is already a worktree for %s, not %s"
+              path (or (plist-get at-path :branch) "a detached HEAD") branch))
+          ((and (file-exists-p path)
+             (not (and (file-directory-p path)
+                    (null (directory-files path nil
+                            directory-files-no-dot-files-regexp t 1)))))
+            (user-error "%s already exists and is not a worktree of %s"
+              path repo))))
+      (list :repo repo :path path :branch branch :main main
+        ;; A worktree whose directory was deleted still claims its
+        ;; path and branch until `git worktree prune'.
+        :prune (plist-get state :prune)
+        :action (cond ((plist-get state :local) 'local)
+                  ((plist-get state :remote) 'remote)
+                  (t 'new))))))
+
+(defun jira-todo--worktree-configure-push (path branch)
+  "Make the first `git push' in PATH publish BRANCH as origin/BRANCH.
+Sets branch.BRANCH.pushRemote to origin, and turns on
+push.autoSetupRemote in the repository config unless it is already
+on (for example globally)."
+  (jira-todo--git-checked path "config"
+    (format "branch.%s.pushRemote" branch) "origin")
+  (unless (equal (cdr (jira-todo--git path "config" "--type=bool" "--get"
+                        "push.autoSetupRemote"))
+            "true")
+    (jira-todo--git-checked path "config" "push.autoSetupRemote" "true")))
+
+(defun jira-todo-worktree-setup (plan &optional title on-done)
+  "Set up the worktree described by PLAN without blocking Emacs.
+PLAN comes from `jira-todo--worktree-plan'.  By action:
+
+  reuse:  nothing; the branch is already checked out at PATH.
+  local:  git worktree add PATH BRANCH
+  remote: git fetch origin BRANCH, then
+          git worktree add --track -b BRANCH PATH origin/BRANCH
+  new:    git fetch origin MAIN, then
+          git worktree add --no-track -b BRANCH PATH origin/MAIN
+
+An existing branch is never re-created and gets no empty commit.  A
+new branch does not track origin/MAIN; it gets a push remote so the
+first `git push' creates origin/BRANCH and sets the upstream (see
+`jira-todo--worktree-configure-push'), and an empty commit with TITLE
+when TITLE is non-empty.  A failed fetch of MAIN is reported and the
+local origin/MAIN is used.  Parent directories are created as needed,
+and stale worktree entries are pruned first when PLAN says so.
+Commands are logged to `jira-todo--worktree-log-buffer'.  ON-DONE,
+when non-nil, is called with OK and the worktree path."
+  (let* ((repo (plist-get plan :repo))
+          (path (plist-get plan :path))
+          (branch (plist-get plan :branch))
+          (main (plist-get plan :main))
+          (base (concat "origin/" main))
+          (done (lambda (ok fmt &rest args)
+                  (apply #'message (concat "jira-todo: " fmt) args)
+                  (when on-done (funcall on-done ok path))))
+          (add (lambda (args then)
+                 (when (plist-get plan :prune)
+                   (jira-todo--git-checked repo "worktree" "prune"))
+                 (make-directory (file-name-directory path) t)
+                 (jira-todo--git-async repo (append (list "worktree" "add") args)
+                   (lambda (added add-output)
+                     (if added
+                       (funcall then)
+                       (funcall done nil "git worktree add failed for %s: %s"
+                         branch add-output))))))
+          (add-existing
+            (lambda ()
+              (funcall add (list path branch)
+                (lambda ()
+                  (funcall done t "Worktree %s on existing branch %s (not created, no empty commit)"
+                    (abbreviate-file-name path) branch))))))
+    (pcase (plist-get plan :action)
+      ('reuse
+        (funcall done t "Branch %s already exists and is checked out in %s"
+          branch (abbreviate-file-name path)))
+      ('local (funcall add-existing))
+      ('remote
+        (jira-todo--git-async repo (list "fetch" "origin" branch)
+          (lambda (_fetched fetch-output)
+            (cond
+              ((jira-todo--git-ok-p repo "show-ref" "--verify" "--quiet"
+                 (concat "refs/heads/" branch))
+                (funcall add-existing))
+              ((not (jira-todo--git-ok-p repo "show-ref" "--verify" "--quiet"
+                      (concat "refs/remotes/origin/" branch)))
+                (funcall done nil "Could not fetch origin/%s: %s" branch fetch-output))
+              (t
+                (funcall add (list "--track" "-b" branch path
+                               (concat "origin/" branch))
+                  (lambda ()
+                    (funcall done t "Worktree %s on existing branch %s tracking origin/%s (no empty commit)"
+                      (abbreviate-file-name path) branch branch))))))))
+      (_
+        (jira-todo--git-async repo (list "fetch" "origin" main)
+          (lambda (fetched fetch-output)
+            (unless fetched
+              (message "jira-todo: git fetch origin %s failed (%s); using local %s"
+                main fetch-output base))
+            (cond
+              ((jira-todo--git-ok-p repo "show-ref" "--verify" "--quiet"
+                 (concat "refs/heads/" branch))
+                ;; Created since the plan was made: use it as is.
+                (funcall add-existing))
+              ((not (jira-todo--git-ok-p repo "show-ref" "--verify" "--quiet"
+                      (concat "refs/remotes/" base)))
+                (funcall done nil "%s does not exist in %s; no worktree created"
+                  base (abbreviate-file-name repo)))
+              (t
+                (funcall add (list "--no-track" "-b" branch path base)
+                  (lambda ()
+                    (jira-todo--worktree-configure-push path branch)
+                    (if (or (null title) (string-empty-p (string-trim title)))
+                      (funcall done t "Worktree %s on new branch %s from %s"
+                        (abbreviate-file-name path) branch base)
+                      (jira-todo--git-async path
+                        (list "commit" "--allow-empty" "-m" title)
+                        (lambda (committed commit-output)
+                          (if committed
+                            (funcall done t
+                              "Worktree %s on new branch %s from %s; empty commit: %s"
+                              (abbreviate-file-name path) branch base title)
+                            (funcall done nil
+                              "Worktree %s created, but the empty commit failed: %s"
+                              (abbreviate-file-name path) commit-output)))))))))))))))
+
+(defun jira-todo--insert-output (data &optional worktree)
+  "Insert formatted `org-mode' TODO for JIRA DATA at point in the current buffer.
+
+When WORKTREE is non-nil, the branch is checked out in a worktree of
+`jira-todo-git-directory' (see `jira-todo-worktree-setup').
+Otherwise it is checked out in `jira-todo-git-directory' itself.
+
+A new branch is created from main with an empty commit.  An existing
+branch (local, or on origin per `git ls-remote') is never re-created
+and gets no empty commit; it is switched to instead (see
+`jira-todo-switch-to-existing-branch'), or reused where it is
+already checked out.  The TODO's Git Directory and prompt name the
+folder where the branch is checked out."
+  (let* ((branch (jira-todo--branch-name (jira-todo--data-key data)
+                   (jira-todo--data-clean-summary data)))
+          (plan-error nil)
+          (plan (when worktree
+                  (condition-case err
+                    (jira-todo--worktree-plan jira-todo-git-directory branch)
+                    (error (setq plan-error (error-message-string err)) nil))))
+          (existing (unless worktree
+                      (jira-todo--existing-branch-plan
+                        jira-todo-git-directory branch)))
+          (output (jira-todo--format-output
+                    data
+                    (cond
+                      (plan (abbreviate-file-name (plist-get plan :path)))
+                      ((and existing (eq (plist-get existing :action) 'elsewhere))
+                        (abbreviate-file-name (plist-get existing :path)))))))
     (jira-todo--insert-todo-entry output)
     (let* ((fields (jira-todo--parse-labeled-fields output))
             (branch (cdr (assoc "Branch" fields)))
@@ -601,8 +1045,15 @@ buffer is in `org-mode', because TEXT is inserted as a heading."
       (cond
         ((or (null branch) (string-empty-p branch))
           (message "You must manually create branch, could not identify name."))
+        (plan
+          (jira-todo-worktree-setup plan title))
+        (worktree
+          (message "jira-todo: no worktree created: %s" plan-error))
+        (existing
+          (jira-todo-switch-to-existing-branch existing))
         ((git-tools-branch-create-from-main branch jira-todo-git-directory)
           (git-tools-empty-commit-message title jira-todo-git-directory))))))
+
 
 (defun jira-todo--parse-input (input)
   "Parse INPUT into a JIRA key.
@@ -1586,11 +2037,26 @@ the number of replacements."
     count))
 
 ;;;###autoload
-(defun jira-todo-fetch (&optional input)
+(defun jira-todo-fetch (&optional input worktree)
   "Fetch a JIRA ticket and generate an `org-mode' TODO and Slack message.
 INPUT can be a full URL, a key like JIRA-11111, or just an issue number.
-If INPUT is not provided, prompt interactively."
-  (interactive)
+If INPUT is not provided, prompt interactively.
+
+Without a prefix argument, the ticket's branch is created and checked
+out in `jira-todo-git-directory'.  With a prefix argument
+\(\[universal-argument]; any non-nil WORKTREE), the branch is set up
+in its own worktree beside that repository instead, e.g.
+~/dev/worktree/Phoenix/KEY_slug for ~/dev/Phoenix (see
+`jira-todo-worktree-path' and `jira-todo-worktree-setup'), and the
+TODO's Git Directory names the worktree, so later commands such as
+`jira-todo-update-with-pr' work in it.
+
+In both modes, when the branch already exists (locally or on origin)
+it is not re-created and no empty commit is added; it is switched to
+\(without a prefix) or checked out in the worktree (with one), or
+reused where it is already checked out.  The TODO's Git Directory
+names where the branch is checked out."
+  (interactive (list nil current-prefix-arg))
   (let* ((input (or (jira-todo--clipboard-jira-url) input
                   (and (not (called-interactively-p 'any)) nil)
                   (read-string "JIRA issue (URL, key, or number): ")))
@@ -1607,7 +2073,7 @@ If INPUT is not provided, prompt interactively."
                  (lambda (&key data &allow-other-keys)
                    (if (buffer-live-p buf)
                      (with-current-buffer buf
-                       (jira-todo--insert-output data))
+                       (jira-todo--insert-output data worktree))
                      (message "JIRA %s fetched, but buffer %s no longer exists"
                        key buf))))
       :error (cl-function
