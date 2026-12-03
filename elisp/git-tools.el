@@ -5,7 +5,7 @@
 ;; Author: Todd Ornett <toddgh@acquirus.com>
 ;; Maintainer: Todd Ornett <toddgh@acquirus.com>
 ;; Created: April 02, 2025
-;; Modified: October 16, 2026
+;; Modified: December 3, 2026
 ;; Version: 0.0.1
 ;; Keywords: vc tools convenience files
 ;; Package-Requires: ((emacs "29.1"))
@@ -60,6 +60,24 @@ GIT_TOOLS_REVIEW_HOME environment variable when present."
   :type 'directory
   :group 'git-tools)
 
+(defcustom git-tools-worktree-home
+  (getenv "GIT_TOOLS_WORKTREE_HOME")
+  "Base directory for worktrees made by `git-tools-worktree-create'.
+When nil or empty, use a `worktree' directory next to the main
+worktree of the repository, e.g. ~/dev/worktree for ~/dev/MyProjects.
+Each worktree is created at BASE/REPO/BRANCH, where any `/' in
+BRANCH is replaced with `-'.  Set from the GIT_TOOLS_WORKTREE_HOME
+environment variable when present."
+  :type '(choice (const :tag "Sibling `worktree' directory" nil)
+           directory)
+  :group 'git-tools)
+
+(defcustom git-tools-worktree-init-submodules t
+  "Non-nil means initialize submodules in new worktrees.
+`git-tools-worktree-create' does this for each worktree it makes."
+  :type 'boolean
+  :group 'git-tools)
+
 (defun git-tools--project-root ()
   "Return the root directory of the current git project, or nil if none.
 Delegates to `magit-toplevel', which also handles worktrees and
@@ -94,12 +112,12 @@ prompt for a directory and print the project name."
 
 If ROOT is under the user's home directory, the base is `~', so the
 result includes everything between the home directory and ROOT — e.g.
-\"dev/Phoenix\" for ~/dev/Phoenix, or just \"Phoenix\" for ~/Phoenix,
+\"dev/MyProjects\" for ~/dev/MyProjects, or just \"MyProjects\" for ~/MyProjects,
 or \"\" if ROOT is the home directory itself.
 
 Otherwise, the base is `/', so the result is ROOT's absolute path with
-the leading slash stripped — e.g. \"opt/repos/Phoenix\" for
-/opt/repos/Phoenix."
+the leading slash stripped — e.g. \"opt/repos/MyProjects\" for
+/opt/repos/MyProjects."
   (let* ((root (directory-file-name (expand-file-name root)))
           (home (directory-file-name (expand-file-name "~"))))
     (cond
@@ -2037,6 +2055,293 @@ prefix argument, the current buffer's repository is used."
             branch upstream (abbreviate-file-name root)))
         (t
           (user-error "Upstream not set: `%s' does not exist" upstream))))))
+
+(defun git-tools--git-output (&rest args)
+  "Run git with ARGS in `default-directory'.
+Return (EXIT-CODE . OUTPUT), where OUTPUT is trimmed stdout+stderr."
+  (with-temp-buffer
+    (let ((code (apply #'call-process "git" nil t nil args)))
+      (cons code (string-trim (buffer-string))))))
+
+(defun git-tools--worktree-entries (&optional directory)
+  "Return the worktrees of the repository containing DIRECTORY.
+Each element is a plist with keys `:path', `:head', `:branch' (a full
+ref such as \"refs/heads/main\", or nil), `:bare', `:detached',
+`:locked' and `:prunable'.  The first element is the main worktree.
+Return nil when DIRECTORY is not in a git repository."
+  (when-let* ((root (git-tools--repo-root directory)))
+    (let ((default-directory root)
+           entries current)
+      (let ((result (git-tools--git-output "worktree" "list" "--porcelain")))
+        (when (zerop (car result))
+          (dolist (line (append (split-string (cdr result) "\n") (list "")))
+            (cond
+              ((string-empty-p line)
+                (when current
+                  (push current entries)
+                  (setq current nil)))
+              ((string-prefix-p "worktree " line)
+                (setq current (list :path (substring line 9))))
+              ((string-prefix-p "HEAD " line)
+                (setq current (plist-put current :head (substring line 5))))
+              ((string-prefix-p "branch " line)
+                (setq current (plist-put current :branch (substring line 7))))
+              ((string= line "bare")
+                (setq current (plist-put current :bare t)))
+              ((string= line "detached")
+                (setq current (plist-put current :detached t)))
+              ((string-prefix-p "locked" line)
+                (setq current (plist-put current :locked t)))
+              ((string-prefix-p "prunable" line)
+                (setq current (plist-put current :prunable t)))))))
+      (nreverse entries))))
+
+(defun git-tools--worktree-branch-name (entry)
+  "Return the short branch name of worktree ENTRY, or nil."
+  (when-let* ((ref (plist-get entry :branch)))
+    (string-remove-prefix "refs/heads/" ref)))
+
+(defun git-tools--worktree-label (entry)
+  "Return a one-line description of worktree ENTRY."
+  (let ((branch (git-tools--worktree-branch-name entry))
+         (head (plist-get entry :head)))
+    (format "%-24s %-8s %s%s%s"
+      (cond (branch branch)
+        ((plist-get entry :bare) "(bare)")
+        (t "(detached)"))
+      (if head (substring head 0 (min 7 (length head))) "")
+      (abbreviate-file-name (plist-get entry :path))
+      (if (plist-get entry :locked) " [locked]" "")
+      (if (plist-get entry :prunable) " [prunable]" ""))))
+
+(defun git-tools--worktree-has-submodules-p (path)
+  "Return non-nil if the worktree at PATH declares submodules."
+  (file-exists-p (expand-file-name ".gitmodules" path)))
+
+(defun git-tools--worktree-dirty-p (path)
+  "Return non-nil if the worktree at PATH, or a submodule in it, is dirty.
+Submodules count as dirty for uncommitted changes, untracked files, or
+a checked-out commit that differs from the one the worktree records."
+  (let* ((default-directory (file-name-as-directory path))
+          (result (git-tools--git-output
+                    "status" "--porcelain" "--ignore-submodules=none")))
+    (and (zerop (car result))
+      (not (string-empty-p (cdr result))))))
+
+;;;###autoload
+(defun git-tools-worktree-list (&optional directory)
+  "Return the git worktrees for the repository in DIRECTORY.
+DIRECTORY defaults to the current buffer's directory.  The result is
+a list of plists as described in `git-tools--worktree-entries'; the
+first is the main worktree.  When called interactively, also show the
+worktrees in the `*Git Worktrees*' buffer."
+  (interactive)
+  (let* ((root (git-tools--repo-root directory))
+          (entries (git-tools--worktree-entries directory)))
+    (when (called-interactively-p 'interactive)
+      (if (null entries)
+        (message "No worktrees found or not a git repository: %s"
+          (or directory (git-tools--default-directory)))
+        (let ((buffer (get-buffer-create "*Git Worktrees*")))
+          (with-current-buffer buffer
+            (let ((inhibit-read-only t))
+              (erase-buffer)
+              (insert (format "Worktrees for %s (%d):\n\n"
+                        (abbreviate-file-name root) (length entries)))
+              (dolist (entry entries)
+                (insert (git-tools--worktree-label entry) "\n"))
+              (goto-char (point-min))
+              (special-mode)))
+          (display-buffer buffer))))
+    entries))
+
+(defun git-tools--worktree-main-root (root)
+  "Return the main worktree path for the repository containing ROOT.
+Falls back to ROOT.  This keeps the default location stable when a
+command is run from inside a linked worktree."
+  (file-name-as-directory
+    (or (plist-get (car (git-tools--worktree-entries root)) :path)
+      root)))
+
+(defun git-tools-worktree-base-directory (&optional root)
+  "Return the expanded base directory for worktrees of the repo at ROOT.
+ROOT defaults to the current project root or `default-directory'."
+  (let ((root (or root (git-tools--project-root) default-directory)))
+    (file-name-as-directory
+      (if (and (stringp git-tools-worktree-home)
+            (not (string-empty-p git-tools-worktree-home)))
+        (expand-file-name git-tools-worktree-home)
+        (expand-file-name
+          "worktree"
+          (file-name-directory
+            (directory-file-name (git-tools--worktree-main-root root))))))))
+
+(defun git-tools--worktree-default-path (root branch)
+  "Return the default worktree path for BRANCH of the repo at ROOT."
+  (expand-file-name
+    (concat (git-tools-project-name (git-tools--worktree-main-root root))
+      "/"
+      (replace-regexp-in-string "[/\\\\]" "-" branch))
+    (git-tools-worktree-base-directory root)))
+
+;;;###autoload
+(defun git-tools-worktree-create (branch &optional dir directory)
+  "Create a worktree for BRANCH and return its directory name.
+
+BRANCH is passed through `git-tools-normalize-branch-name'.  DIR is
+the worktree location and defaults to
+`git-tools-worktree-base-directory'/REPO/BRANCH (see
+`git-tools--worktree-default-path').  DIRECTORY is any directory in
+the source repository; if it is not in a git repository, prompt via
+`git-tools--ensure-project-directory'.
+
+If BRANCH exists locally, it is checked out in the new worktree.  If
+it only exists as origin/BRANCH, a local tracking branch is created.
+Otherwise a new branch is created from the main branch (preferring
+origin's copy, after a fetch).
+
+Signal a `user-error' when BRANCH is already checked out in another
+worktree, DIR exists and is not empty, or git fails.
+
+Interactively, a prefix argument prompts for the worktree directory."
+  (interactive
+    (list (read-string "Worktree branch: ")
+      (when current-prefix-arg
+        (read-directory-name "Worktree directory: "
+          (git-tools-worktree-base-directory)))))
+  (let* ((root (or (git-tools--repo-root
+                     (git-tools--ensure-project-directory directory))
+                 (user-error "Not inside a git repository")))
+          (default-directory root)
+          (branch (git-tools-normalize-branch-name (string-trim branch)))
+          (_ (when (string-empty-p branch)
+               (user-error "Branch name is empty")))
+          (dest (directory-file-name
+                  (expand-file-name
+                    (or dir (git-tools--worktree-default-path root branch)))))
+          (in-use (seq-find
+                    (lambda (entry)
+                      (equal (git-tools--worktree-branch-name entry) branch))
+                    (git-tools--worktree-entries root))))
+    (when in-use
+      (user-error "Branch `%s' is already checked out in %s"
+        branch (plist-get in-use :path)))
+    (when (and (file-exists-p dest)
+            (not (and (file-directory-p dest)
+                   (null (directory-files dest nil "\\`[^.]\\|\\`\\.[^.]" t)))))
+      (user-error "Worktree path exists and is not empty: %s" dest))
+    (make-directory (file-name-directory dest) t)
+    (let* ((args
+             (cond
+               ((magit-branch-p branch)
+                 (list "worktree" "add" dest branch))
+               ((magit-branch-p (concat "origin/" branch))
+                 (list "worktree" "add" "--track" "-b" branch dest
+                   (concat "origin/" branch)))
+               (t
+                 (let ((main (or (git-tools-main-branch-name root)
+                               (user-error
+                                 "Could not determine main branch for %s" root))))
+                   (magit-git-success "fetch" "origin")
+                   (list "worktree" "add" "-b" branch dest
+                     (if (magit-branch-p (concat "origin/" main))
+                       (concat "origin/" main)
+                       main))))))
+            (result (apply #'git-tools--git-output args)))
+      (unless (zerop (car result))
+        (user-error "Add git worktree failed: %s" (cdr result)))
+      (when (and git-tools-worktree-init-submodules
+              (git-tools--worktree-has-submodules-p dest))
+        (let* ((default-directory (file-name-as-directory dest))
+                (sub (git-tools--git-output
+                       "submodule" "update" "--init" "--recursive")))
+          (unless (zerop (car sub))
+            (message "Worktree created, but submodule init failed: %s"
+              (cdr sub)))))
+      (when (fboundp 'magit-refresh)
+        (magit-refresh))
+      (message "Created worktree for `%s' at %s"
+        branch (abbreviate-file-name dest))
+      (file-name-as-directory dest))))
+
+;;;###autoload
+(defun git-tools-worktree-delete (&optional path force directory)
+  "Remove the worktree at PATH.
+
+PATH defaults to a worktree chosen with `completing-read' from the
+linked worktrees of the repository in DIRECTORY (the main worktree
+is never offered).  Refuse to remove the worktree containing
+`default-directory'.  When FORCE is non-nil, pass `--force' so a
+dirty or locked worktree is removed; otherwise, if git refuses,
+offer to retry with force.
+
+After removal, kill buffers visiting files under PATH and offer to
+delete the worktree's local branch with `git branch -d'.
+
+Interactively, confirm first, and a prefix argument sets FORCE."
+  (interactive (list nil current-prefix-arg))
+  (let* ((interactive-p (called-interactively-p 'interactive))
+          (root (or (git-tools--repo-root directory)
+                  (user-error "Not inside a git repository")))
+          (default-directory root)
+          (linked (seq-remove (lambda (entry) (plist-get entry :bare))
+                    (cdr (git-tools--worktree-entries root))))
+          (choices (mapcar (lambda (entry)
+                             (cons (git-tools--worktree-label entry) entry))
+                     linked))
+          (entry (cond
+                   (path
+                     (or (seq-find (lambda (e)
+                                     (file-equal-p (plist-get e :path) path))
+                           linked)
+                       (user-error "%s is not a linked worktree" path)))
+                   ((null choices)
+                     (user-error "No linked worktrees in %s" root))
+                   (t (cdr (assoc (completing-read "Delete worktree: "
+                                    (mapcar #'car choices) nil t)
+                             choices)))))
+          (target (plist-get entry :path))
+          (branch (git-tools--worktree-branch-name entry)))
+    (when (file-in-directory-p (expand-file-name default-directory) target)
+      (user-error "Cannot delete the worktree you are currently in: %s" target))
+    (when (and interactive-p
+            (not (y-or-n-p (format "Remove worktree %s? "
+                             (abbreviate-file-name target)))))
+      (user-error "Worktree not removed"))
+    (let* ((submodules (git-tools--worktree-has-submodules-p target))
+            (force-now (or force submodules)))
+      (when (and submodules (not force)
+              (git-tools--worktree-dirty-p target)
+              (not (y-or-n-p
+                     (format "%s has uncommitted changes (possibly in a submodule).  Remove anyway? "
+                       (abbreviate-file-name target)))))
+        (user-error "Worktree not removed"))
+      (let ((result (apply #'git-tools--git-output
+                      (append '("worktree" "remove")
+                        (and force-now '("--force"))
+                        (list target)))))
+        (when (and (not (zerop (car result))) (not force-now)
+                (y-or-n-p (format "%s\nForce removal? " (cdr result))))
+          (setq result (git-tools--git-output
+                         "worktree" "remove" "--force" target)))
+        (unless (zerop (car result))
+          (user-error "Remove git worktree failed: %s" (cdr result)))))
+    ;; Don't leave buffers pointing at files that no longer exist.
+    (dolist (buf (buffer-list))
+      (when-let* ((file (buffer-file-name buf)))
+        (when (file-in-directory-p file target)
+          (kill-buffer buf))))
+    (message "Removed worktree %s" (abbreviate-file-name target))
+    (when (and branch (magit-branch-p branch)
+            (y-or-n-p (format "Also delete local branch `%s'? " branch)))
+      (let ((result (git-tools--git-output "branch" "-d" branch)))
+        (if (zerop (car result))
+          (message "Removed worktree and deleted branch `%s'" branch)
+          (message "Worktree removed; branch `%s' kept: %s"
+            branch (cdr result)))))
+    (when (fboundp 'magit-refresh)
+      (magit-refresh))
+    t))
 
 (provide 'git-tools)
 ;;; git-tools.el ends here
