@@ -793,7 +793,10 @@ If the point is not on a file, copies the full path of the current directory."
 
 (use-package! colima)
 
-(use-package! git-tools)
+(use-package! git-tools
+  :config
+  (with-eval-after-load 'savehist
+    (add-to-list 'savehist-additional-variables 'git-tools-last-repository)))
 
 (use-package! cargo-tools)
 
@@ -814,10 +817,7 @@ If the point is not on a file, copies the full path of the current directory."
 (use-package! status)
 
 (use-package! jira-todo
-  :after request
-  :config
-  (with-eval-after-load 'savehist
-    (add-to-list 'savehist-additional-variables 'jira-todo-last-repository)))
+  :after request)
 
 (use-package! markdown-tools)
 

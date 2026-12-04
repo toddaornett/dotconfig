@@ -78,6 +78,16 @@ environment variable when present."
   :type 'boolean
   :group 'git-tools)
 
+(defcustom git-tools-last-repository nil
+  "Git repository used by the last worktree or JIRA branch operation.
+Set by `git-tools-resolve-repository', which the worktree commands and
+`jira-todo-fetch' use, so a command started from a buffer outside any
+project repository, such as an org tasks file, operates on the
+repository last worked in.  Add this variable to
+`savehist-additional-variables' to keep it across sessions."
+  :type '(choice (const :tag "None" nil) directory)
+  :group 'git-tools)
+
 (defun git-tools--project-root ()
   "Return the root directory of the current git project, or nil if none.
 Delegates to `magit-toplevel', which also handles worktrees and
@@ -2131,12 +2141,16 @@ a checked-out commit that differs from the one the worktree records."
 ;;;###autoload
 (defun git-tools-worktree-list (&optional directory)
   "Return the git worktrees for the repository in DIRECTORY.
-DIRECTORY defaults to the current buffer's directory.  The result is
-a list of plists as described in `git-tools--worktree-entries'; the
-first is the main worktree.  When called interactively, also show the
-worktrees in the `*Git Worktrees*' buffer."
+DIRECTORY defaults to the repository chosen by
+`git-tools-resolve-repository': the current buffer's repository, except
+in an org notes buffer, otherwise the repository last worked in.  The
+result is a list of plists as described in
+`git-tools--worktree-entries'; the first is the main worktree.  When
+called interactively, also show the worktrees in the `*Git Worktrees*'
+buffer."
   (interactive)
-  (let* ((root (git-tools--repo-root directory))
+  (let* ((directory (or directory (git-tools-resolve-repository nil t)))
+          (root (git-tools--repo-root directory))
           (entries (git-tools--worktree-entries directory)))
     (when (called-interactively-p 'interactive)
       (if (null entries)
@@ -2163,10 +2177,93 @@ command is run from inside a linked worktree."
     (or (plist-get (car (git-tools--worktree-entries root)) :path)
       root)))
 
+(defun git-tools--buffer-repository-candidate-p ()
+  "Return non-nil when the current buffer's repository may be used implicitly.
+False for buffers in or under `org-directory': that repository holds
+notes and tasks, not the project worktrees belong to."
+  (not (and (boundp 'org-directory)
+         (stringp org-directory)
+         (not (string-empty-p org-directory))
+         (ignore-errors
+           (let ((dir (file-name-as-directory
+                        (file-truename (git-tools--default-directory))))
+                  (org (file-name-as-directory
+                         (file-truename (expand-file-name org-directory)))))
+             (string-prefix-p org dir))))))
+
+(defun git-tools-resolve-repository (&optional directory include-buffer)
+  "Return the git repository root to use for git-tools work.
+
+DIRECTORY, when inside a git repository, wins.  When INCLUDE-BUFFER
+is non-nil, the current buffer's repository is considered next, unless
+the buffer is under `org-directory'; an org tasks file lives in the
+notes repository, which is not the project being worked on.  Then come
+`git-tools-last-repository', the repository last used by the worktree
+commands or `jira-todo-fetch', and `git-tools-project-directory'.
+When none is a repository, ask for a directory, defaulting to the last
+known one.
+
+The chosen repository is remembered in `git-tools-last-repository'
+and `git-tools-project-directory', returned as the main worktree root
+as a directory name."
+  (let* ((buffer-root (and include-buffer
+                        (git-tools--buffer-repository-candidate-p)
+                        (git-tools--repo-root
+                          (git-tools--default-directory))))
+          (repo (or (and directory (git-tools--repo-root directory))
+                  buffer-root
+                  (and git-tools-last-repository
+                    (git-tools--repo-root git-tools-last-repository))
+                  (and git-tools-project-directory
+                    (git-tools--repo-root git-tools-project-directory)))))
+    (unless repo
+      (let* ((default (or (cl-find-if
+                            (lambda (dir)
+                              (and (stringp dir) (not (string-empty-p dir))
+                                (file-directory-p (expand-file-name dir))))
+                            (list git-tools-last-repository
+                              git-tools-project-directory
+                              directory
+                              (git-tools--default-directory)))
+                        default-directory))
+              (chosen (read-directory-name
+                        "Git repository: " default nil t)))
+        (setq repo (or (git-tools--repo-root chosen)
+                     (user-error "%s is not inside a git repository" chosen)))))
+    (setq repo (file-name-as-directory
+                 (file-truename (git-tools--worktree-main-root repo)))
+      git-tools-last-repository repo
+      git-tools-project-directory repo)
+    repo))
+
+;;;###autoload
+(defun git-tools-set-repository (directory)
+  "Remember DIRECTORY's git repository for the worktree commands.
+The value goes in `git-tools-last-repository', which `jira-todo-fetch'
+also uses and `savehist' can keep across sessions.  Signal a
+`user-error' when DIRECTORY is not inside a git repository."
+  (interactive
+    (list (read-directory-name "Git repository: "
+            (or (and (stringp git-tools-last-repository)
+                  (file-directory-p git-tools-last-repository)
+                  git-tools-last-repository)
+              default-directory)
+            nil t)))
+  (let ((repo (git-tools--repo-root directory)))
+    (unless repo
+      (user-error "%s is not inside a git repository" directory))
+    (setq git-tools-last-repository
+      (file-name-as-directory (file-truename repo))
+      git-tools-project-directory git-tools-last-repository)
+    (message "Git repository set to %s"
+      (abbreviate-file-name git-tools-last-repository))
+    git-tools-last-repository))
+
 (defun git-tools-worktree-base-directory (&optional root)
   "Return the expanded base directory for worktrees of the repo at ROOT.
-ROOT defaults to the current project root or `default-directory'."
-  (let ((root (or root (git-tools--project-root) default-directory)))
+ROOT defaults to the repository chosen by
+`git-tools-resolve-repository'."
+  (let ((root (or root (git-tools-resolve-repository nil t))))
     (file-name-as-directory
       (if (and (stringp git-tools-worktree-home)
             (not (string-empty-p git-tools-worktree-home)))
@@ -2191,9 +2288,10 @@ ROOT defaults to the current project root or `default-directory'."
 BRANCH is passed through `git-tools-normalize-branch-name'.  DIR is
 the worktree location and defaults to
 `git-tools-worktree-base-directory'/REPO/BRANCH (see
-`git-tools--worktree-default-path').  DIRECTORY is any directory in
-the source repository; if it is not in a git repository, prompt via
-`git-tools--ensure-project-directory'.
+`git-tools-worktree-default-path').  DIRECTORY is any directory in
+the source repository, resolved by `git-tools-resolve-repository': the
+current buffer's repository, except in an org notes buffer, otherwise
+the repository last worked in.
 
 If BRANCH exists locally, it is checked out in the new worktree.  If
 it only exists as origin/BRANCH, a local tracking branch is created.
@@ -2208,10 +2306,9 @@ Interactively, a prefix argument prompts for the worktree directory."
     (list (read-string "Worktree branch: ")
       (when current-prefix-arg
         (read-directory-name "Worktree directory: "
-          (git-tools-worktree-base-directory)))))
-  (let* ((root (or (git-tools--repo-root
-                     (git-tools--ensure-project-directory directory))
-                 (user-error "Not inside a git repository")))
+          (git-tools-worktree-base-directory
+            (git-tools-resolve-repository nil t))))))
+  (let* ((root (git-tools-resolve-repository directory t))
           (default-directory root)
           (branch (git-tools-normalize-branch-name (string-trim branch)))
           (_ (when (string-empty-p branch)
@@ -2269,9 +2366,10 @@ Interactively, a prefix argument prompts for the worktree directory."
   "Remove the worktree at PATH.
 
 PATH defaults to a worktree chosen with `completing-read' from the
-linked worktrees of the repository in DIRECTORY (the main worktree
-is never offered).  Refuse to remove the worktree containing
-`default-directory'.  When FORCE is non-nil, pass `--force' so a
+linked worktrees of the repository in DIRECTORY, resolved by
+`git-tools-resolve-repository' (the main worktree is never offered).
+Refuse to remove the worktree containing `default-directory'.  When
+FORCE is non-nil, pass `--force' so a
 dirty or locked worktree is removed; otherwise, if git refuses,
 offer to retry with force.
 
@@ -2281,9 +2379,9 @@ delete the worktree's local branch with `git branch -d'.
 Interactively, confirm first, and a prefix argument sets FORCE."
   (interactive (list nil current-prefix-arg))
   (let* ((interactive-p (called-interactively-p 'interactive))
-          (root (or (git-tools--repo-root directory)
-                  (user-error "Not inside a git repository")))
-          (default-directory root)
+          (buffer-directory (git-tools--default-directory))
+          (root (git-tools-resolve-repository directory t))
+          (default-directory (file-name-as-directory root))
           (linked (seq-remove (lambda (entry) (plist-get entry :bare))
                     (cdr (git-tools--worktree-entries root))))
           (choices (mapcar (lambda (entry)
@@ -2302,7 +2400,7 @@ Interactively, confirm first, and a prefix argument sets FORCE."
                              choices)))))
           (target (plist-get entry :path))
           (branch (git-tools--worktree-branch-name entry)))
-    (when (file-in-directory-p (expand-file-name default-directory) target)
+    (when (file-in-directory-p (expand-file-name buffer-directory) target)
       (user-error "Cannot delete the worktree you are currently in: %s" target))
     (when (and interactive-p
             (not (y-or-n-p (format "Remove worktree %s? "

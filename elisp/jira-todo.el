@@ -78,23 +78,13 @@ prints ids for the channels you follow)."
   (or (getenv "JIRA_TODO_GIT_DIRECTORY") "~/Projects")
   "Directory used to find the git repository for a new branch.
 When this is inside a git repository, `jira-todo-fetch' uses that
-repository, for a plain checkout and for a worktree alike.  When it is
-not, the repository last used by `jira-todo-fetch'
-\(`jira-todo-last-repository') is reused instead; with neither known
-the function asks for a repository and remembers the answer, so
-fetching from a buffer outside any repository, such as an org tasks
-file, does not have to guess.  See `jira-todo--base-repository'."
+repository, for a plain checkout and for a worktree alike.  Otherwise
+the repository last used by `jira-todo-fetch' or the worktree commands
+\(`git-tools-last-repository') is reused; with neither known the
+function asks for a repository and remembers the answer, so fetching
+from an org tasks file does not have to guess.  See
+`git-tools-resolve-repository'."
   :type 'string
-  :group 'jira-todo)
-
-(defcustom jira-todo-last-repository nil
-  "Git repository the last `jira-todo-fetch' branch was created in.
-Set and reused by `jira-todo--base-repository' so a fetch started
-from a buffer outside any repository does not have to ask every time.
-Add this variable to `savehist-additional-variables' to keep it
-across sessions; the user config does that when `savehist-mode' is
-used."
-  :type '(choice (const :tag "None" nil) directory)
   :group 'jira-todo)
 
 (defcustom jira-todo-worktree-root-name "worktree"
@@ -1027,46 +1017,13 @@ when non-nil, is called with OK and the worktree path."
                               "Worktree %s created, but the empty commit failed: %s"
                               (abbreviate-file-name path) commit-output)))))))))))))))
 
-(defun jira-todo--repo-root (dir)
-  "Return the root of the git repository DIR is inside, or nil."
-  (when (and (stringp dir) (not (string-empty-p dir))
-          (file-directory-p (expand-file-name dir)))
-    (ignore-errors (git-tools--git-repo-p (expand-file-name dir)))))
-
 (defun jira-todo--base-repository ()
   "Return the repository in which to create the fetched ticket's branch.
-
-Resolution order:
-1. `jira-todo-git-directory', when it is inside a git repository.
-2. `jira-todo-last-repository', the repository last used by
-   `jira-todo-fetch'.  `savehist' can keep it across sessions.
-3. Ask for a directory, defaulting to the last known repository, and
-   remember the answer in `jira-todo-last-repository' and
-   `git-tools-project-directory'.
-
-The current buffer's directory is not considered, so fetching from an
-org tasks file inside the notes repository cannot pick that repository
-by accident.  Asking rather than guessing also keeps a switch to
-another project explicit."
-  (let* ((repo (or (jira-todo--repo-root jira-todo-git-directory)
-                 (jira-todo--repo-root jira-todo-last-repository))))
-    (unless repo
-      (let* ((default (or (jira-todo--repo-root jira-todo-last-repository)
-                        (jira-todo--repo-root git-tools-project-directory)
-                        (and (stringp jira-todo-git-directory)
-                          (not (string-empty-p jira-todo-git-directory))
-                          (file-directory-p
-                            (expand-file-name jira-todo-git-directory))
-                          (expand-file-name jira-todo-git-directory))
-                        default-directory))
-              (chosen (read-directory-name
-                        "Git repository for this ticket: " default nil t)))
-        (setq repo (or (jira-todo--repo-root chosen)
-                     (user-error "%s is not inside a git repository" chosen)))))
-    (setq repo (directory-file-name (file-truename repo))
-      git-tools-project-directory repo
-      jira-todo-last-repository repo)
-    repo))
+Resolves `jira-todo-git-directory' with
+`git-tools-resolve-repository', ignoring the current buffer: a fetch
+started from an org tasks file, which may live in its own notes
+repository, must use the project worked on, not the notes repository."
+  (git-tools-resolve-repository jira-todo-git-directory nil))
 
 (defun jira-todo--insert-output (data &optional worktree repo)
   "Insert formatted `org-mode' TODO for JIRA DATA at point in the current buffer.
@@ -2117,10 +2074,11 @@ reused where it is already checked out.  The TODO's Git Directory
 names where the branch is checked out.
 
 The repository is `jira-todo-git-directory' when that is inside a git
-repository, else `jira-todo-last-repository' from an earlier fetch;
-with neither known, prompt for one.  So fetching from an org tasks
-file, which may itself live in an unrelated repository, still uses the
-right project.  See `jira-todo--base-repository'."
+repository, else the repository last used by the worktree commands or
+an earlier fetch (`git-tools-last-repository'); with neither known,
+prompt for one.  So fetching from an org tasks file, which may itself
+live in an unrelated repository, still uses the right project.  See
+`jira-todo--base-repository'."
   (interactive (list nil current-prefix-arg))
   (let* ((input (or (jira-todo--clipboard-jira-url) input
                   (and (not (called-interactively-p 'any)) nil)
