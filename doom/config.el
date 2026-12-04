@@ -814,7 +814,10 @@ If the point is not on a file, copies the full path of the current directory."
 (use-package! status)
 
 (use-package! jira-todo
-  :after request)
+  :after request
+  :config
+  (with-eval-after-load 'savehist
+    (add-to-list 'savehist-additional-variables 'jira-todo-last-repository)))
 
 (use-package! markdown-tools)
 

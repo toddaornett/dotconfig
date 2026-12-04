@@ -76,10 +76,25 @@ prints ids for the channels you follow)."
 
 (defcustom jira-todo-git-directory
   (or (getenv "JIRA_TODO_GIT_DIRECTORY") "~/Projects")
-  "Directory for creating git branch from todo.
-When `jira-todo-fetch' is called with a prefix argument, this is the
-repository a new worktree is added to; see `jira-todo-worktree-path'."
+  "Directory used to find the git repository for a new branch.
+When this is inside a git repository, `jira-todo-fetch' uses that
+repository, for a plain checkout and for a worktree alike.  When it is
+not, the repository last used by `jira-todo-fetch'
+\(`jira-todo-last-repository') is reused instead; with neither known
+the function asks for a repository and remembers the answer, so
+fetching from a buffer outside any repository, such as an org tasks
+file, does not have to guess.  See `jira-todo--base-repository'."
   :type 'string
+  :group 'jira-todo)
+
+(defcustom jira-todo-last-repository nil
+  "Git repository the last `jira-todo-fetch' branch was created in.
+Set and reused by `jira-todo--base-repository' so a fetch started
+from a buffer outside any repository does not have to ask every time.
+Add this variable to `savehist-additional-variables' to keep it
+across sessions; the user config does that when `savehist-mode' is
+used."
+  :type '(choice (const :tag "None" nil) directory)
   :group 'jira-todo)
 
 (defcustom jira-todo-worktree-root-name "worktree"
@@ -863,10 +878,13 @@ name), :prune and :action, one of:
   `new'    BRANCH does not exist: create it from origin/MAIN in a
            worktree at :path.
 :prune is non-nil when stale worktree entries (whose directory is
-gone) must be pruned before adding the worktree.  Signal a
-`user-error' when DIR is not a git repository or the worktree path is
+gone) must be pruned before adding the worktree.  DIR is resolved to
+a repository like `git-tools-branch-create-from-main' does, asking
+for one when it is not inside a git repository.  Signal a
+`user-error' when no repository is found or the worktree path is
 taken."
-  (let* ((repo (or (jira-todo--repo-main-worktree dir)
+  (let* ((repo (or (jira-todo--repo-main-worktree
+                     (git-tools--ensure-project-directory dir))
                  (user-error "Git directory %s is missing or not a git repository"
                    dir)))
           (state (jira-todo--branch-state repo branch))
@@ -1009,12 +1027,53 @@ when non-nil, is called with OK and the worktree path."
                               "Worktree %s created, but the empty commit failed: %s"
                               (abbreviate-file-name path) commit-output)))))))))))))))
 
-(defun jira-todo--insert-output (data &optional worktree)
+(defun jira-todo--repo-root (dir)
+  "Return the root of the git repository DIR is inside, or nil."
+  (when (and (stringp dir) (not (string-empty-p dir))
+          (file-directory-p (expand-file-name dir)))
+    (ignore-errors (git-tools--git-repo-p (expand-file-name dir)))))
+
+(defun jira-todo--base-repository ()
+  "Return the repository in which to create the fetched ticket's branch.
+
+Resolution order:
+1. `jira-todo-git-directory', when it is inside a git repository.
+2. `jira-todo-last-repository', the repository last used by
+   `jira-todo-fetch'.  `savehist' can keep it across sessions.
+3. Ask for a directory, defaulting to the last known repository, and
+   remember the answer in `jira-todo-last-repository' and
+   `git-tools-project-directory'.
+
+The current buffer's directory is not considered, so fetching from an
+org tasks file inside the notes repository cannot pick that repository
+by accident.  Asking rather than guessing also keeps a switch to
+another project explicit."
+  (let* ((repo (or (jira-todo--repo-root jira-todo-git-directory)
+                 (jira-todo--repo-root jira-todo-last-repository))))
+    (unless repo
+      (let* ((default (or (jira-todo--repo-root jira-todo-last-repository)
+                        (jira-todo--repo-root git-tools-project-directory)
+                        (and (stringp jira-todo-git-directory)
+                          (not (string-empty-p jira-todo-git-directory))
+                          (file-directory-p
+                            (expand-file-name jira-todo-git-directory))
+                          (expand-file-name jira-todo-git-directory))
+                        default-directory))
+              (chosen (read-directory-name
+                        "Git repository for this ticket: " default nil t)))
+        (setq repo (or (jira-todo--repo-root chosen)
+                     (user-error "%s is not inside a git repository" chosen)))))
+    (setq repo (directory-file-name (file-truename repo))
+      git-tools-project-directory repo
+      jira-todo-last-repository repo)
+    repo))
+
+(defun jira-todo--insert-output (data &optional worktree repo)
   "Insert formatted `org-mode' TODO for JIRA DATA at point in the current buffer.
 
 When WORKTREE is non-nil, the branch is checked out in a worktree of
-`jira-todo-git-directory' (see `jira-todo-worktree-setup').
-Otherwise it is checked out in `jira-todo-git-directory' itself.
+REPO (see `jira-todo-worktree-setup').  Otherwise it is checked out in
+REPO itself.  REPO defaults to `jira-todo--base-repository'.
 
 A new branch is created from main with an empty commit.  An existing
 branch (local, or on origin per `git ls-remote') is never re-created
@@ -1022,22 +1081,22 @@ and gets no empty commit; it is switched to instead (see
 `jira-todo-switch-to-existing-branch'), or reused where it is
 already checked out.  The TODO's Git Directory and prompt name the
 folder where the branch is checked out."
-  (let* ((branch (jira-todo--branch-name (jira-todo--data-key data)
+  (let* ((repo (or repo (jira-todo--base-repository)))
+          (branch (jira-todo--branch-name (jira-todo--data-key data)
                    (jira-todo--data-clean-summary data)))
           (plan-error nil)
           (plan (when worktree
                   (condition-case err
-                    (jira-todo--worktree-plan jira-todo-git-directory branch)
+                    (jira-todo--worktree-plan repo branch)
                     (error (setq plan-error (error-message-string err)) nil))))
           (existing (unless worktree
-                      (jira-todo--existing-branch-plan
-                        jira-todo-git-directory branch)))
+                      (jira-todo--existing-branch-plan repo branch)))
           (output (jira-todo--format-output
                     data
-                    (cond
-                      (plan (abbreviate-file-name (plist-get plan :path)))
-                      ((and existing (eq (plist-get existing :action) 'elsewhere))
-                        (abbreviate-file-name (plist-get existing :path)))))))
+                    (or (and plan (abbreviate-file-name (plist-get plan :path)))
+                      (and existing
+                        (abbreviate-file-name (plist-get existing :path)))
+                      (abbreviate-file-name repo)))))
     (jira-todo--insert-todo-entry output)
     (let* ((fields (jira-todo--parse-labeled-fields output))
             (branch (cdr (assoc "Branch" fields)))
@@ -1051,8 +1110,8 @@ folder where the branch is checked out."
           (message "jira-todo: no worktree created: %s" plan-error))
         (existing
           (jira-todo-switch-to-existing-branch existing))
-        ((git-tools-branch-create-from-main branch jira-todo-git-directory)
-          (git-tools-empty-commit-message title jira-todo-git-directory))))))
+        ((git-tools-branch-create-from-main branch repo)
+          (git-tools-empty-commit-message title repo))))))
 
 
 (defun jira-todo--parse-input (input)
@@ -2055,7 +2114,13 @@ In both modes, when the branch already exists (locally or on origin)
 it is not re-created and no empty commit is added; it is switched to
 \(without a prefix) or checked out in the worktree (with one), or
 reused where it is already checked out.  The TODO's Git Directory
-names where the branch is checked out."
+names where the branch is checked out.
+
+The repository is `jira-todo-git-directory' when that is inside a git
+repository, else `jira-todo-last-repository' from an earlier fetch;
+with neither known, prompt for one.  So fetching from an org tasks
+file, which may itself live in an unrelated repository, still uses the
+right project.  See `jira-todo--base-repository'."
   (interactive (list nil current-prefix-arg))
   (let* ((input (or (jira-todo--clipboard-jira-url) input
                   (and (not (called-interactively-p 'any)) nil)
@@ -2073,7 +2138,10 @@ names where the branch is checked out."
                  (lambda (&key data &allow-other-keys)
                    (if (buffer-live-p buf)
                      (with-current-buffer buf
-                       (jira-todo--insert-output data worktree))
+                       (condition-case err
+                         (jira-todo--insert-output data worktree)
+                         (user-error
+                           (message "jira-todo: %s" (error-message-string err)))))
                      (message "JIRA %s fetched, but buffer %s no longer exists"
                        key buf))))
       :error (cl-function
