@@ -857,6 +857,12 @@ If the point is not on a file, copies the full path of the current directory."
 
 (use-package! caveman)
 
+(use-package! term-tools
+  :commands (term-tools-vterm)
+  :init
+  (map! :leader
+    :desc "Vterm at point" "o t" #'term-tools-vterm))
+
 ;;; Flycheck
 ;; Doom config uses macros (after!, use-package!, …) that flycheck's standalone
 ;; emacs-lisp byte-compiler cannot evaluate. Use `doom sync` for real syntax checks.
