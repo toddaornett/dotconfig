@@ -46,6 +46,26 @@
   :type 'string
   :group 'jira-todo)
 
+(defcustom jira-todo-branch-type-prefixes
+  '(("Bug" . "fix")
+     ("New Feature" . "feat")
+     ("Improvement" . "feat")
+     ("Story" . "feat")
+     ("Task" . "feat"))
+  "Alist of JIRA issue-type name to conventional-commit branch prefix.
+A branch for issue type TYPE becomes PREFIX/KEY_slug; types without
+an entry (or nil type) get no prefix.  Keys are matched with
+`assoc', so entries are compared with `equal'."
+  :type '(alist :key-type string :value-type string)
+  :group 'jira-todo)
+
+(defcustom jira-todo-branch-summary-max-chars 40
+  "Maximum characters of slugified summary used in branch names.
+The slug keeps whole hyphenated words up to this length; a single
+word longer than the cap is hard-truncated."
+  :type 'natnum
+  :group 'jira-todo)
+
 (defcustom jira-todo-username
   (or (getenv "JIRA_USER") "")
   "JIRA username (email)."
@@ -530,15 +550,46 @@ placeholder is a markdown link, `[PR-TBD](PR-TBD)', so
     "\\[[A-Z]+\\][ ]*" ""
     (format "%s" (alist-get 'summary (alist-get 'fields data)))))
 
-(defun jira-todo--branch-name (key clean-summary)
-  "Return the branch name for KEY and CLEAN-SUMMARY, e.g. KEY_fix-cache."
-  (let* ((branch-base     (replace-regexp-in-string "['’]s\\b" "" clean-summary))
-          (branch-words    (replace-regexp-in-string "[^A-Za-z0-9]+" "-" branch-base))
-          (branch-compact  (replace-regexp-in-string "-+" "-" branch-words))
-          (branch-trimmed  (replace-regexp-in-string "-+$" "" branch-compact))
-          (branch-summ     (downcase branch-trimmed)))
+(defun jira-todo--summary-slug (clean-summary)
+  "Return a lowercase hyphenated slug of CLEAN-SUMMARY.
+The slug keeps whole words up to `jira-todo-branch-summary-max-chars'
+characters; a single word longer than the cap is hard-truncated."
+  (let* ((base     (replace-regexp-in-string "['’]s\\b" "" clean-summary))
+          (words    (replace-regexp-in-string "[^A-Za-z0-9]+" "-" base))
+          (compact  (replace-regexp-in-string "-+" "-" words))
+          (trimmed  (replace-regexp-in-string "\\`-+\\|-+$" "" compact))
+          (summ     (downcase trimmed))
+          (max      (max 8 jira-todo-branch-summary-max-chars)))
+    (if (<= (length summ) max)
+      summ
+      (let ((parts (split-string summ "-" t)))
+        (cond
+          ((null parts) "")
+          ((> (length (car parts)) max)
+            (substring (car parts) 0 max))
+          (t
+            (let ((out (car parts))
+                   (rest (cdr parts)))
+              (while (and rest (<= (+ 1 (length out) (length (car rest))) max))
+                (setq out (concat out "-" (pop rest))))
+              out)))))))
+
+(defun jira-todo--branch-name (key clean-summary &optional issue-type)
+  "Return the branch name for KEY, CLEAN-SUMMARY, and ISSUE-TYPE.
+The summary is slugified and capped by
+`jira-todo--summary-slug'.  When ISSUE-TYPE has an entry in
+`jira-todo-branch-type-prefixes', the branch is prefixed with the
+conventional-commit type, e.g. fix/KEY_short-slug."
+  (let* ((prefix (cdr (assoc issue-type jira-todo-branch-type-prefixes)))
+          (summ   (jira-todo--summary-slug clean-summary)))
     (git-tools-normalize-branch-name
-      (format "%s_%s" key branch-summ))))
+      (if prefix
+        (format "%s/%s_%s" prefix key summ)
+        (format "%s_%s" key summ)))))
+
+(defun jira-todo--issue-type (data)
+  "Return the issue-type name of parsed JIRA DATA, or nil."
+  (alist-get 'name (alist-get 'issuetype (alist-get 'fields data))))
 
 (defun jira-todo--format-output (data &optional git-directory)
   "Format `org-mode' TODO and message from parsed JIRA DATA.
@@ -548,7 +599,8 @@ Also copies the prompt block via `caveman-copy-region'."
   (let* ((key             (jira-todo--data-key data))
           (url             (jira-todo--key-to-browse-url key))
           (clean-summary   (jira-todo--data-clean-summary data))
-          (branch          (jira-todo--branch-name key clean-summary))
+          (branch          (jira-todo--branch-name key clean-summary
+                             (jira-todo--issue-type data)))
           (git-directory   (or git-directory jira-todo-git-directory))
           (output
             (concat
@@ -713,16 +765,24 @@ DIR may be a subdirectory or a linked worktree of the repository."
       (directory-file-name (plist-get main :path)))))
 
 (defun jira-todo--worktree-subdir (branch)
-  "Return a single directory name for BRANCH (no slashes or leading dots)."
-  (replace-regexp-in-string
-    "\\`\\.+" ""
-    (replace-regexp-in-string "[/\\:[:space:]]+" "-" branch)))
+  "Return a single directory name for BRANCH (no slashes or leading dots).
+
+Drops a conventional-commit prefix such as `fix/' and keeps the
+ticket key and summary slug, so `fix/ENG-20731_pin-monthly'
+becomes `ENG-20731_pin-monthly'."
+  (let ((name branch))
+    (when (string-match "\\`[a-z]+/\\(.*\\)" name)
+      (setq name (match-string 1 name)))
+    (replace-regexp-in-string
+      "\\`\\.+" ""
+      (replace-regexp-in-string "[/\\:[:space:]]+" "-" (or name branch)))))
 
 (defun jira-todo-worktree-path (repo branch)
   "Return the worktree directory for BRANCH of the repository REPO.
-It is PARENT/`jira-todo-worktree-root-name'/NAME/BRANCH, where REPO is
-PARENT/NAME, so for ~/dev/Phoenix and ENG-1_fix it is
-~/dev/worktree/Phoenix/ENG-1_fix.  A `/' in BRANCH becomes `-'."
+It is PARENT/`jira-todo-worktree-root-name'/NAME/SUBDIR, where REPO is
+PARENT/NAME and SUBDIR is BRANCH with a conventional-commit
+prefix dropped and `/' replaced by `-', so for ~/dev/Phoenix and
+fix/ENG-1_short it is ~/dev/worktree/Phoenix/ENG-1_short."
   (let* ((repo (directory-file-name (expand-file-name repo)))
           (parent (file-name-directory repo)))
     (expand-file-name
@@ -1040,7 +1100,8 @@ already checked out.  The TODO's Git Directory and prompt name the
 folder where the branch is checked out."
   (let* ((repo (or repo (jira-todo--base-repository)))
           (branch (jira-todo--branch-name (jira-todo--data-key data)
-                   (jira-todo--data-clean-summary data)))
+                   (jira-todo--data-clean-summary data)
+                   (jira-todo--issue-type data)))
           (plan-error nil)
           (plan (when worktree
                   (condition-case err
@@ -1428,19 +1489,51 @@ trimmed.  TEXT without a prefix is returned trimmed."
           (setq text (replace-regexp-in-string regexp "" text))))
       (string-trim text))))
 
-(defun jira-todo--pr-title (url)
-  "Return the summary of the pull request at URL, or nil.
+(defun jira-todo--title-ticket-key (title)
+  "Return the ticket key in TITLE's leading prefixes, or nil.
 
-Tries the `gh' CLI first, then the GitHub REST API.  The PR title
-is returned with any leading ticket or conventional-commit prefix
-removed.  Returns nil when URL is not a GitHub pull-request URL,
-both lookups fail, or only a prefix was found."
+Follows `jira-todo--strip-title-prefix': strips each leading
+ticket or commit-type prefix until none remains, and returns the
+ticket key (without brackets) from the last ticket prefix seen,
+e.g. \"ENG-1234\".  nil when TITLE has no ticket prefix."
+  (when (stringp title)
+    (let ((prev nil)
+           (key nil)
+           (text (string-trim title)))
+      (while (not (equal prev text))
+        (setq prev text)
+        (cond
+          ((string-match jira-todo--ticket-prefix-regexp text)
+            (let ((end (match-end 0))
+                   (prefix (match-string 0 text)))
+              (when (string-match "[A-Za-z][A-Za-z0-9]*-[0-9]+" prefix)
+                (setq key (match-string 0 prefix)))
+              (setq text (substring text end))))
+          ((string-match jira-todo--commit-type-prefix-regexp text)
+            (setq text (substring text (match-end 0))))))
+      key)))
+
+(defun jira-todo--pr-raw-title (url)
+  "Return the unmodified title of the pull request at URL, or nil.
+
+Tries the `gh' CLI first, then the GitHub REST API.  Returns nil
+when URL is not a GitHub pull-request URL or both lookups fail."
   (when-let* ((number (git-tools--github-pr-number url))
                (owner-repo (jira-todo--pr-url-owner-repo url))
                (owner (car owner-repo))
                (repo (cdr owner-repo))
                (title (or (jira-todo--pr-title-via-gh owner repo number)
-                        (jira-todo--pr-title-via-api owner repo number)))
+                        (jira-todo--pr-title-via-api owner repo number))))
+    title))
+
+(defun jira-todo--pr-title (url)
+  "Return the summary of the pull request at URL, or nil.
+
+The raw title from `jira-todo--pr-raw-title' with any leading
+ticket or conventional-commit prefix removed.  Returns nil when
+URL is not a GitHub pull-request URL, both lookups fail, or only
+a prefix was found."
+  (when-let* ((title (jira-todo--pr-raw-title url))
                (summary (jira-todo--strip-title-prefix title))
                ((not (string-empty-p summary))))
     summary))
@@ -2053,6 +2146,56 @@ the number of replacements."
     count))
 
 ;;;###autoload
+(defun jira-todo--twg-binary ()
+  "Return the twg CLI path, or nil when unavailable."
+  (or (executable-find "twg")
+      (let ((candidate (expand-file-name ".local/bin/twg" (or (getenv "HOME") "~"))))
+        (when (file-executable-p candidate)
+          candidate))))
+
+(defun jira-todo--twg-site ()
+  "Return the Atlassian site name for `jira-todo-base-url'."
+  (replace-regexp-in-string "\\`https?://" "" jira-todo-base-url))
+
+(defun jira-todo--fetch-issue-via-twg (key)
+  "Fetch JIRA issue KEY with the `twg' CLI and return parsed issue DATA.
+
+twg authenticates with OAuth, so this path needs no JIRA API token.
+The returned alist keeps the REST `key'/`fields' shape that
+`jira-todo--data-key' and `jira-todo--data-clean-summary' expect:
+twg flattens the REST `fields' object onto the issue, so it is
+re-wrapped under `fields'."
+  (let ((bin (jira-todo--twg-binary)))
+    (unless bin
+      (error "twg CLI not found; fix PATH or jira-todo token auth"))
+    ;; twg's pipe output can lose trailing bytes when the process exits;
+    ;; redirect to a file and read that instead.
+    (let* ((tmpfile (make-temp-file "jira-todo-twg"))
+           (exit (call-process bin nil (list :file tmpfile) nil
+                               "jira" "workitem" "get" key
+                               "--site" (jira-todo--twg-site)
+                               "-o" "json" "--output-summary" "none")))
+      (unwind-protect
+        (progn
+          (unless (zerop exit)
+            (error "twg jira workitem get %s failed (%d): %s"
+              key exit (string-trim (with-temp-buffer
+                                       (insert-file-contents tmpfile)
+                                       (buffer-string)))))
+          (let* ((json-object-type 'alist)
+                  (json-array-type 'vector)
+                  (envelope (json-read-from-string
+                              (with-temp-buffer
+                                 (insert-file-contents tmpfile)
+                                 (buffer-string))))
+                  (data (cdr (assq 'data envelope)))
+                  (issue (and (vectorp data) (> (length data) 0) (aref data 0))))
+            (unless issue
+              (error "twg returned no data for %s" key))
+            `((key . ,(alist-get 'key issue))
+               (fields . ,issue))))
+        (delete-file tmpfile)))))
+
 (defun jira-todo-fetch (&optional input worktree)
   "Fetch a JIRA ticket and generate an `org-mode' TODO and Slack message.
 INPUT can be a full URL, a key like JIRA-11111, or just an issue number.
@@ -2088,7 +2231,18 @@ live in an unrelated repository, still uses the right project.  See
           ;; The response callback runs in whichever buffer is current
           ;; when it fires, so pin the buffer the TODO belongs to.
           (buf (current-buffer)))
-    (request rest-url
+    (if (jira-todo--twg-binary)
+      ;; twg uses OAuth: no JIRA API token to maintain.
+      (let ((data (jira-todo--fetch-issue-via-twg key)))
+        (if (buffer-live-p buf)
+          (with-current-buffer buf
+            (condition-case err
+              (jira-todo--insert-output data worktree)
+              (user-error
+                (message "jira-todo: %s" (error-message-string err)))))
+          (message "JIRA %s fetched, but buffer %s no longer exists"
+            key buf)))
+      (request rest-url
       :headers `(("Accept"        . "application/json")
                   ("Authorization" . ,(jira-todo--auth-header)))
       :parser #'json-read
@@ -2104,7 +2258,7 @@ live in an unrelated repository, still uses the right project.  See
                        key buf))))
       :error (cl-function
                (lambda (&key error-thrown &allow-other-keys)
-                 (message "Error fetching JIRA ticket: %S" error-thrown))))))
+                 (message "Error fetching JIRA ticket: %S" error-thrown)))))))
 
 ;;;###autoload
 (defun jira-todo-update-with-pr (&optional url)
@@ -2160,7 +2314,13 @@ ring."
 The pull request URL is taken from the system clipboard and must be
 a non-JIRA http(s) GitHub pull request URL; otherwise nothing is
 inserted and this signals.  Point must be in an `org-mode' buffer,
-because the TODO is inserted as a heading.
+because the TODO is inserted as a heading.  The heading names the
+pull request title instead of the URL (via `jira-todo--pr-raw-title':
+`gh' CLI, else the GitHub REST API), with the ticket key from the
+title's leading prefix (e.g. \"ENG-1234\") written as plain text
+before the remaining summary; the URL goes on the following
+`URL: ' line, and the heading keeps the URL when the title cannot
+be looked up.
 
 A matching local clone is used when one exists (see
 `jira-todo--find-repo-from-remote': `jira-todo-git-directory' and
@@ -2194,6 +2354,16 @@ inserted and this signals."
     (let* ((owner-repo (jira-todo--pr-url-owner-repo url))
             (owner (car owner-repo))
             (repo (cdr owner-repo))
+            (raw-title (jira-todo--pr-raw-title url))
+            (ticket (jira-todo--title-ticket-key raw-title))
+            (title (and raw-title
+                     (let ((summary (jira-todo--strip-title-prefix raw-title)))
+                       (unless (string-empty-p summary) summary))))
+            (label (cond
+                     ((and ticket title) (concat ticket " " title))
+                     (ticket ticket)
+                     (title title)
+                     (t url)))
             (source (or (jira-todo--find-repo-from-remote owner repo nil)
                       (jira-todo--origin-template-repo owner)))
             (buf (current-buffer))
@@ -2212,7 +2382,8 @@ inserted and this signals."
               (jira-todo--insert-todo-entry
                 (concat
                   (format "*** TODO %s: Review PR %s\n"
-                    jira-todo-peer-code-review-prefix url)
+                    jira-todo-peer-code-review-prefix label)
+                  (format "URL: %s\n" url)
                   (format "Branch: %s\n" branch)
                   (format "Git Directory: %s\n" home)
                   (format "Prompt:\n")
@@ -2223,7 +2394,7 @@ inserted and this signals."
               (save-excursion
                 (goto-char (point-min))
                 (when (search-forward
-                        (format "Review PR %s\nBranch: %s\n" url branch)
+                        (format "URL: %s\nBranch: %s\n" url branch)
                         nil t)
                   (when (re-search-forward "^--begin--\n" nil t)
                     (let ((start (point)))

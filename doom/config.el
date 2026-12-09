@@ -892,3 +892,19 @@ If the point is not on a file, copies the full path of the current directory."
 (when (display-graphic-p)
   (require 'server)
   (unless (server-running-p) (server-start)))
+
+;;; org-link: chrome:// URLs (e.g. [[chrome://whats-new/][Chrome what's new]])
+;; Org splits "chrome://whats-new/" into type "chrome" + path "//whats-new/";
+;; without a :follow handler C-c C-o errors with "Unhandled link type".
+(after! org
+  (org-link-set-parameters
+   "chrome"
+   :follow (lambda (path)
+             ;; Bare `open chrome:...' fails: LaunchServices has no handler for
+             ;; the chrome: scheme ("The file couldn't be opened"). Target
+             ;; Chrome explicitly; only Chrome can open chrome:// URLs anyway.
+             ;; `activate' focuses Chrome even when Emacs is fullscreen.
+             (start-process "open-chrome" nil "osascript" "-e"
+                            (format "tell application \"Google Chrome\" to open location \"%s\""
+                                    (concat "chrome:" path))
+                            "-e" "tell application \"Google Chrome\" to activate"))))
