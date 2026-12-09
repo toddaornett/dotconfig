@@ -5,7 +5,7 @@
 ;; Author: Todd Ornett <toddgh@acquirus.com>
 ;; Maintainer: Todd Ornett <toddgh@acquirus.com>
 ;; Created: November 13, 2026
-;; Modified: November 20, 2026
+;; Modified: December 9, 2026
 ;; Version: 0.1.0
 ;; Keywords: tools ai convenience
 ;; Package-Requires: ((emacs "29.1"))
@@ -349,7 +349,7 @@ When the cycle has more items, the breakdown is marked partial."
   :group 'ai-usage)
 
 (defun ai-usage--cursor-team (headers callback)
-  "Fetch the session's primary Cursor team and pass it to CALLBACK.
+  "Fetch the session's primary Cursor team with HEADERS and pass it to CALLBACK.
 CALLBACK receives `(ERR TEAM)', where TEAM is the raw alist."
   (ai-usage--http-json
     "POST" ai-usage--cursor-teams-url headers "{}"
@@ -388,19 +388,19 @@ CALLBACK receives `(ERR TEAM)', where TEAM is the raw alist."
 HEADERS authenticate the request.  CALLBACK receives `(ERR DOLLARS)'; the
 dashboard shows this figure as the spend chart's \"Total\"."
   (ai-usage--http-json
-   "POST" ai-usage--cursor-daily-usage-url headers
-   (json-encode `((scope . "user")
-                  (startTime . ,start)
-                  (endTime . ,end)
-                  (groupBy . ["usageType"])
-                  (topN . 20)))
-   (lambda (err data)
-     (if err
-         (funcall callback err nil)
-       (funcall callback
-                nil
-                (string-to-number
-                 (format "%s" (or (alist-get 'totalContractedCost data) 0))))))))
+    "POST" ai-usage--cursor-daily-usage-url headers
+    (json-encode `((scope . "user")
+                    (startTime . ,start)
+                    (endTime . ,end)
+                    (groupBy . ["usageType"])
+                    (topN . 20)))
+    (lambda (err data)
+      (if err
+        (funcall callback err nil)
+        (funcall callback
+          nil
+          (string-to-number
+            (format "%s" (or (alist-get 'totalContractedCost data) 0))))))))
 
 (defun ai-usage--cursor-item-cost (item)
   "Return the contracted cost in dollars of billing ITEM."
@@ -493,15 +493,15 @@ CALLBACK with a plist of :requests, :breakdown and :breakdown-error
                   (finish err)
                   (seq-doseq (item (alist-get 'data data))
                     (let* ((model (alist-get 'model (alist-get 'displayExtras item)))
-                           (source (ai-usage--cursor-item-source item))
-                           (credits (equal (alist-get 'usageType item) "credits"))
-                           (cost (if credits 0.0 (ai-usage--cursor-item-cost item)))
-                           (tokens (ai-usage--cursor-item-tokens item)))
+                            (source (ai-usage--cursor-item-source item))
+                            (credits (equal (alist-get 'usageType item) "credits"))
+                            (cost (if credits 0.0 (ai-usage--cursor-item-cost item)))
+                            (tokens (ai-usage--cursor-item-tokens item)))
                       (cl-incf seen)
                       (ai-usage--cursor-tally sources source cost tokens)
                       (when model
                         (ai-usage--cursor-tally models (cons source model)
-                                                cost tokens))))
+                          cost tokens))))
                   (let ((pagination (alist-get 'pagination data)))
                     (cond
                       ((not (eq (alist-get 'hasMore pagination) t))
@@ -545,16 +545,16 @@ CALLBACK with a plist of :requests, :breakdown and :breakdown-error
                           headers start end
                           (lambda (err spend)
                             (if err
-                                (progn
-                                  (setq ai-usage--token-cache nil)
-                                  (funcall callback (list :provider 'cursor :error err)))
+                              (progn
+                                (setq ai-usage--token-cache nil)
+                                (funcall callback (list :provider 'cursor :error err)))
                               (setq plist (plist-put plist :used spend))
                               (setq plist
-                                    (plist-put plist :percent
-                                               (let ((limit (plist-get plist :limit)))
-                                                 (if (> limit 0)
-                                                     (* 100.0 (/ spend limit))
-                                                   0.0))))
+                                (plist-put plist :percent
+                                  (let ((limit (plist-get plist :limit)))
+                                    (if (> limit 0)
+                                      (* 100.0 (/ spend limit))
+                                      0.0))))
                               (ai-usage--cursor-fetch-items
                                 headers start end
                                 (lambda (items)
