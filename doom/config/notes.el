@@ -7,6 +7,9 @@
 If it does not exist, than the web bookmarks menu will not be provided.")
 
 (after! org
+  (org-link-set-parameters "chrome"
+    :follow (lambda (path)
+              (browse-url (concat "chrome:" path))))
   (setq org-todo-keywords
     '((sequence
         "TODO(t)"
