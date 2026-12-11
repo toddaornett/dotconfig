@@ -17,7 +17,7 @@
 ;; idle-only phase and runs full-awake until `nodoze-until-time'.
 ;;
 ;; `M-x nodoze-kill` terminates the caffeinate process currently tracked by
-;; nodoze (or reports that none is running).
+;; nodoze-begin (or reports that none is running).
 ;;
 ;; `M-x nodoze-status` reports the start time, duration, and expected end
 ;; time of the currently tracked caffeinate process.
@@ -425,7 +425,7 @@ PHASE is `idle' (then a full-awake follow-up) or `full'."
       (t (list 'idle (nodoze--seconds-until nodoze-idle-until-time))))))
 
 ;;;###autoload
-(defun nodoze (duration &optional scheduled)
+(defun nodoze-begin (duration &optional scheduled)
   "Prevent the system from sleeping for DURATION, logging to *nodoze* buffer.
 DURATION is a human-friendly duration string; see `nodoze--parse-duration'
 for the accepted formats (e.g. \"1h30m\", \"5 minutes\", \"45s\", \"1d 2h\",
