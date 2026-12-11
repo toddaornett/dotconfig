@@ -230,10 +230,10 @@
                 {
                     "identifiers": {
                         "is_keyboard": true,
-                        "product_id": 641,
+                        "product_id": 834,
                         "vendor_id": 1452
                     },
-                    "manipulate_caps_lock_led": false
+                    "ignore": true
                 },
                 {
                     "identifiers": {
@@ -259,22 +259,6 @@
                 {
                     "from": { "consumer_key_code": "al_calculator" },
                     "to": [{ "key_code": "vk_none" }]
-                },
-                {
-                    "from": { "key_code": "japanese_eisuu" },
-                    "to": [{ "key_code": "left_command" }]
-                },
-                {
-                    "from": { "key_code": "japanese_kana" },
-                    "to": [{ "key_code": "right_option" }]
-                },
-                {
-                    "from": { "key_code": "left_command" },
-                    "to": [{ "key_code": "japanese_eisuu" }]
-                },
-                {
-                    "from": { "key_code": "right_option" },
-                    "to": [{ "key_code": "japanese_kana" }]
                 }
             ],
             "virtual_hid_keyboard": { "keyboard_type_v2": "jis" }
@@ -303,16 +287,6 @@
                     }
                 ]
             },
-            "devices": [
-                {
-                    "identifiers": {
-                        "is_keyboard": true,
-                        "product_id": 641,
-                        "vendor_id": 1452
-                    },
-                    "ignore": true
-                }
-            ],
             "name": "Laptop without External Keyboard",
             "virtual_hid_keyboard": { "keyboard_type_v2": "ansi" }
         }
