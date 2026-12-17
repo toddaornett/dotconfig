@@ -114,6 +114,14 @@ For the repository ~/dev/Phoenix and branch KEY_slug the worktree is
   :type 'string
   :group 'jira-todo)
 
+(defcustom jira-todo-review-worktree-root-name "worktree"
+  "Name of the directory under `git-tools-review-home' holding review worktrees.
+For the review clone ~/review-dev/OWNER/REPO and branch
+review/pr-123 the worktree is
+~/review-dev/<this>/OWNER/REPO/review-pr-123."
+  :type 'string
+  :group 'jira-todo)
+
 (defcustom jira-todo-peer-code-review-prefix
   (or (getenv "JIRA_TODO_PEER_CODE_REVIEW_PREFIX") "")
   "Prefix to append after TODO text for a peer code review task."
@@ -2307,6 +2315,62 @@ ring."
       (if copied " (copied Teams/Slack message)" ""))
     count))
 
+(defun jira-todo--review-branch (pr-number)
+  "Return the local branch name used to review PR-NUMBER.
+One worktree is used per review, so the branch is keyed by the pull
+request number rather than its head branch name, which two pull
+requests can share."
+  (format "review/pr-%s" pr-number))
+
+(defun jira-todo-review-worktree-path (owner repo branch)
+  "Return the review worktree directory for OWNER/REPO and BRANCH.
+It is BASE/`jira-todo-review-worktree-root-name'/OWNER/REPO/SUBDIR,
+where BASE is `git-tools-review-base-directory' and SUBDIR is BRANCH
+with `/' replaced by `-', so for ~/review-dev, owner/repo and
+review/pr-123 it is ~/review-dev/worktree/owner/repo/review-pr-123."
+  (expand-file-name
+    (replace-regexp-in-string "[/\\:[:space:]]+" "-" branch)
+    (expand-file-name (concat owner "/" repo)
+      (expand-file-name jira-todo-review-worktree-root-name
+        (git-tools-review-base-directory)))))
+
+(defun jira-todo--review-worktree-refresh (path branch pr-number)
+  "Reset the review worktree at PATH (on BRANCH) to PR-NUMBER's head.
+
+Discards local changes and untracked files, then moves BRANCH to the
+pull request's current head, mirroring `git-tools-review-start'."
+  (jira-todo--git-checked path "reset" "--hard" "HEAD")
+  (jira-todo--git-checked path "clean" "-fd")
+  (jira-todo--git-checked path "checkout" "--force" branch)
+  (jira-todo--git-checked path "fetch" "origin" (format "pull/%s/head" pr-number))
+  (jira-todo--git-checked path "reset" "--hard" "FETCH_HEAD"))
+
+(defun jira-todo--review-worktree-checkout (owner repo pr-number source)
+  "Check out PR-NUMBER of OWNER/REPO in a review worktree; return its path.
+
+The review clone under `git-tools-review-base-directory' is the main
+repository; SOURCE is an optional local repository used as its clone
+URL template and git-settings source (see
+`git-tools--ensure-review-repo-for').  The pull request is fetched
+from `pull/NUMBER/head' into the local branch
+`jira-todo--review-branch', which is then checked out in a worktree at
+`jira-todo-review-worktree-path'.  When that worktree already exists
+it is brought up to date instead of being re-created.  Signal a
+`user-error' when the clone cannot be created or git fails."
+  (let* ((review-repo (git-tools--ensure-review-repo-for owner repo source))
+          (branch (jira-todo--review-branch pr-number))
+          (path (jira-todo-review-worktree-path owner repo branch)))
+    (if (git-tools--git-repo-p path)
+        (progn
+          (jira-todo--review-worktree-refresh path branch pr-number)
+          (file-name-as-directory (expand-file-name path)))
+      (jira-todo--git-checked review-repo "worktree" "prune")
+      (jira-todo--git-checked review-repo "fetch" "--force" "origin"
+        (format "pull/%s/head:%s" pr-number branch))
+      (make-directory (file-name-directory path) t)
+      (jira-todo--git-checked review-repo "worktree" "add" path branch)
+      (file-name-as-directory (expand-file-name path)))))
+
 ;;;###autoload
 (defun jira-todo-insert-peer-code-review-task ()
   "Start a peer code review and insert a TODO describing it.
@@ -2326,24 +2390,21 @@ A matching local clone is used when one exists (see
 `jira-todo--find-repo-from-remote': `jira-todo-git-directory' and
 the parallel review clones under `git-tools-review-home').  If none
 exists, a same-owner sibling is used as an origin URL template
-when available.  The pull request is reviewed in a parallel clone
-under `git-tools-review-home', created from origin by
-`git-tools-review-start' when that destination does not exist,
-which resets and cleans the review clone and checks out the pull
-request's head branch.  Only then is the TODO inserted, above the
-TODO point was on, with the Branch the review ended up on, that
-review directory, and the review prompt `git-tools-review-start'
+when available.  The pull request is checked out in its own review
+worktree under `git-tools-review-home'/`jira-todo-review-worktree-root-name',
+created from origin by `jira-todo--review-worktree-checkout', which
+clones the review repository once and then adds one worktree per
+pull request.  Only then is the TODO inserted, above the TODO point
+was on, with the Branch the review is on (`jira-todo--review-branch'),
+that review directory, and the review prompt `git-tools-review-prompt'
 leaves on the kill ring.  That ordering matters: inserted before
-the review, the Branch would name the pre-review branch and the
-Prompt would be the previous kill, not the review prompt.
+the review, the Prompt would be the previous kill, not the review
+prompt.
 
 The text between the --begin-- and --end-- lines is then passed
 through `caveman-region'.
 
-`git-tools-review-start' reports a failed fetch or checkout only in
-its process buffer, so the branch is re-read afterwards.  When the
-review did not leave the pull request's head branch, nothing is
-inserted and this signals."
+A failed fetch or checkout signals and inserts nothing."
   (interactive)
   (let ((url (or (jira-todo--clipboard-pr-url)
                (user-error "Clipboard does not hold a pull request URL"))))
@@ -2354,6 +2415,7 @@ inserted and this signals."
     (let* ((owner-repo (jira-todo--pr-url-owner-repo url))
             (owner (car owner-repo))
             (repo (cdr owner-repo))
+            (pr-number (git-tools--github-pr-number url))
             (raw-title (jira-todo--pr-raw-title url))
             (ticket (jira-todo--title-ticket-key raw-title))
             (title (and raw-title
@@ -2366,16 +2428,17 @@ inserted and this signals."
                      (t url)))
             (source (or (jira-todo--find-repo-from-remote owner repo nil)
                       (jira-todo--origin-template-repo owner)))
+            (branch (jira-todo--review-branch pr-number))
             (buf (current-buffer))
             (position (copy-marker (point))))
       (unwind-protect
-        (let* ((home (save-window-excursion (git-tools-review-start source)))
-                (branch (git-tools-current-branch-name home)))
-          (when (or (null branch)
-                  (equal branch (git-tools-main-branch-name home)))
-            (user-error
-              "Review left %s on %s; no TODO inserted"
-              home (or branch "a detached HEAD")))
+        (let* ((path (save-window-excursion
+                       (jira-todo--review-worktree-checkout
+                         owner repo pr-number source)))
+                (main (or (git-tools-main-branch-name path)
+                        (user-error "Could not determine main branch for %s"
+                          path))))
+          (kill-new (git-tools-review-prompt path branch url main))
           (when (buffer-live-p buf)
             (with-current-buffer buf
               (goto-char position)
@@ -2385,7 +2448,7 @@ inserted and this signals."
                     jira-todo-peer-code-review-prefix label)
                   (format "URL: %s\n" url)
                   (format "Branch: %s\n" branch)
-                  (format "Git Directory: %s\n" home)
+                  (format "Git Directory: %s\n" path)
                   (format "Prompt:\n")
                   (format "--begin--\n")
                   (format "%s\n" (or (current-kill 0 t) ""))

@@ -1678,6 +1678,19 @@ Tries `gh' first, then the GitHub REST API. Returns nil if both fail."
         (git-tools--pr-head-branch-via-api owner repo pr-number)))))
 
 ;;;###Autoload
+(defun git-tools-review-prompt (directory branch pr-url main)
+  "Return the code-review prompt for DIRECTORY on BRANCH from PR-URL into MAIN."
+  (concat
+    (format "In the directory %s, " directory)
+    (format "please review the latest commits in the current branch %s " branch)
+    (format "from %s " pr-url)
+    (format "to be merged into %s " main)
+    (format "and start with a simple Approve 'Yes' or 'No' and ")
+    (format "if not approved, provide concise list of critical problems. ")
+    (format "Also provide a short list of a few comments for improvement if applicable. ")
+    (format "If possible, include filenames and line numbers for the problem and improvement lists.")))
+
+;;;###autoload
 (defun git-tools-review-start (&optional directory)
   "Start reviewing a GitHub pull request in a dedicated review clone.
 
@@ -1728,14 +1741,9 @@ In that clone:
     (let* ((review-branch
              (or (git-tools--pr-head-branch default-directory pr-number)
                (format "review/pr-%s" pr-number)))
-            (output (concat (format "In the directory %s, " default-directory)
-                      (format "please review the latest commits in the current branch %s " review-branch)
-                      (format "from %s " pr-url)
-                      (format "to be merged into %s " (git-tools-main-branch-name default-directory))
-                      (format "and start with a simple Approve 'Yes' or 'No' and ")
-                      (format "if not approved, provide concise list of critical problems. ")
-                      (format "Also provide a short list of a few comments for improvement if applicable. ")
-                      (format "If possible, include filenames and line numbers for the problem and improvement lists."))))
+            (output (git-tools-review-prompt
+                      default-directory review-branch pr-url
+                      (git-tools-main-branch-name default-directory))))
       (magit-run-git "fetch" "origin"
         (format "pull/%s/head:%s" pr-number review-branch))
       (magit-run-git "checkout" review-branch)
