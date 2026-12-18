@@ -718,6 +718,18 @@ Return (STATUS . STDOUT) with STDOUT trimmed; stderr is discarded."
             (string-join args " ") (abbreviate-file-name dir) output))
         output))))
 
+(defun jira-todo--git-output (dir &rest args)
+  "Run git ARGS in DIR, logging them; return (STATUS . OUTPUT).
+Unlike `jira-todo--git', OUTPUT combines stdout and stderr, so a
+refusal's reason stays available to the caller.  Never signals on
+a non-zero exit; see `jira-todo--git-checked' for that."
+  (let ((default-directory (file-name-as-directory dir)))
+    (with-temp-buffer
+      (let ((status (apply #'call-process "git" nil t nil args))
+            (output (string-trim (buffer-string))))
+        (jira-todo--worktree-log dir args output)
+        (cons status output)))))
+
 (defun jira-todo--git-async (dir args callback)
   "Run git ARGS in DIR without blocking, then call CALLBACK.
 CALLBACK receives OK (non-nil when git exited 0) and the combined
@@ -2153,7 +2165,6 @@ the number of replacements."
       (jira-todo--replace-heading-text new))
     count))
 
-;;;###autoload
 (defun jira-todo--twg-binary ()
   "Return the twg CLI path, or nil when unavailable."
   (or (executable-find "twg")
@@ -2175,7 +2186,7 @@ twg flattens the REST `fields' object onto the issue, so it is
 re-wrapped under `fields'."
   (let ((bin (jira-todo--twg-binary)))
     (unless bin
-      (error "twg CLI not found; fix PATH or jira-todo token auth"))
+      (error "No twg CLI found; fix PATH or jira-todo token auth"))
     ;; twg's pipe output can lose trailing bytes when the process exits;
     ;; redirect to a file and read that instead.
     (let* ((tmpfile (make-temp-file "jira-todo-twg"))
@@ -2186,7 +2197,7 @@ re-wrapped under `fields'."
       (unwind-protect
         (progn
           (unless (zerop exit)
-            (error "twg jira workitem get %s failed (%d): %s"
+            (error "Failed to run twg jira workitem get for %s (%d): %s"
               key exit (string-trim (with-temp-buffer
                                        (insert-file-contents tmpfile)
                                        (buffer-string)))))
@@ -2199,7 +2210,7 @@ re-wrapped under `fields'."
                   (data (cdr (assq 'data envelope)))
                   (issue (and (vectorp data) (> (length data) 0) (aref data 0))))
             (unless issue
-              (error "twg returned no data for %s" key))
+              (error "No data returned by twg for %s" key))
             `((key . ,(alist-get 'key issue))
                (fields . ,issue))))
         (delete-file tmpfile)))))
@@ -2466,6 +2477,1052 @@ A failed fetch or checkout signals and inserts nothing."
                           (caveman-copy-region start end)
                           (set-marker end nil))))))))))
         (set-marker position nil)))))
+
+;;; PR follow-up worktrees
+
+(defcustom jira-todo-pr-follow-up-regexp
+  "\\<follow[-_[:space:]]*ups?\\>"
+  "Regexp identifying a follow-up request in a pull request comment.
+Matching is case-insensitive, so \"follow-up\", \"Follow Up\",
+\"follow_up\" and \"followup\" all match, as do the plurals."
+  :type 'regexp
+  :group 'jira-todo)
+
+(defcustom jira-todo-pr-follow-up-confirm t
+  "Ask which follow-ups to create before making their worktrees.
+`jira-todo-fetch-pr-follow-ups' lists the follow-up comments it
+found, numbered, and lets you edit the selection (all numbers
+by default); a prefix argument skips the prompt and creates
+every follow-up."
+  :type 'boolean
+  :group 'jira-todo)
+
+(defconst jira-todo--pr-follow-up-request-starter-regexp
+  (concat
+   "\\`\\(?:could\\|would\\|can\\|will\\|might\\|may\\|shall\\|should\\)"
+   "[[:space:]]+you\\>"
+   "\\|\\`\\(?:please\\|kindly\\|consider\\|perhaps\\|maybe\\)\\>"
+   "\\|\\`\\(?:how about\\|what about\\)\\>"
+   "\\|\\`\\(?:is it possible\\|do you think\\|any chance\\)\\>")
+  "Regexp matching a sentence that asks for a change instead of stating one.
+Used with `case-fold-search' bound to t, on whitespace-collapsed
+sentences with any follow-up marker removed.")
+
+(defun jira-todo--pr-follow-up-comment-p (body)
+  "Return non-nil when BODY contains a follow-up marker.
+The marker is `jira-todo-pr-follow-up-regexp', matched
+case-insensitively, so \"follow-up\", \"Follow Up\",
+\"follow_up\" and \"followup\" all qualify."
+  (and (stringp body)
+    (let ((case-fold-search t))
+      (string-match-p jira-todo-pr-follow-up-regexp body))))
+
+(defun jira-todo--pr-follow-up-sentences (body)
+  "Return BODY as a list of sentences, fenced code blocks removed.
+Markdown blockquote `>', list bullets and standalone italic
+signature lines at line starts are dropped, and whitespace is
+collapsed, so a sentence may span lines.  Sentence splitting
+is naive: a chunk ends at the first run of `.', `!' or `?', so
+abbreviations produce fragments that the caller rejoins."
+  (let ((lines nil)
+         (in-fence nil))
+    (dolist (line (split-string body "\n"))
+      (let ((trimmed (string-trim line)))
+        (cond
+          ((string-prefix-p "```" trimmed)
+            (setq in-fence (not in-fence)))
+          (in-fence nil)
+          ;; A standalone italic line is a signature, not a statement.
+          ((string-match-p "\\`_[^_]+_\\'" trimmed) nil)
+          (t
+            (push (replace-regexp-in-string
+                    "\\`[ \t]*\\(?:>[ \t]?\\|[-*+][ \t]+\\)" ""
+                    line)
+              lines)))))
+    (let ((text (replace-regexp-in-string "[[:space:]]+" " "
+                    (string-trim (mapconcat #'identity (nreverse lines) "\n")))))
+      (with-temp-buffer
+        (insert text)
+        (goto-char (point-min))
+        (let (sentences)
+          (while (re-search-forward "\\([^.!?]+[.!?]+\\)\\|\\([^.!?]+\\)\\'" nil t)
+            (let ((sentence (string-trim
+                              (match-string (if (match-string 1) 1 2)))))
+              (unless (string-empty-p sentence)
+                (push sentence sentences))))
+          (nreverse sentences))))))
+
+(defun jira-todo--pr-follow-up-strip-marker (sentence)
+  "Return SENTENCE with any follow-up marker and leading punctuation removed."
+  (let* ((case-fold-search t)
+          (s (replace-regexp-in-string
+               jira-todo-pr-follow-up-regexp " " sentence)))
+    (string-trim s "[[:space:][:punct:]]+" "[[:space:]]+")))
+
+(defun jira-todo--pr-follow-up-question-sentence-p (sentence)
+  "Return non-nil when SENTENCE asks for a change instead of stating one.
+That is a sentence ending in `?' or starting with a request
+phrasing such as \"could you\", \"would you\", \"please\" or
+\"consider\" (see
+`jira-todo--pr-follow-up-request-starter-regexp')."
+  (let ((case-fold-search t))
+    (or (string-suffix-p "?" sentence)
+      (string-match-p jira-todo--pr-follow-up-request-starter-regexp
+        sentence))))
+
+(defun jira-todo--pr-follow-up-dequestionify (sentence)
+  "Return SENTENCE as a statement, or nil when nothing remains.
+Leading request phrasing (\"could you please\", \"consider\",
+\"how about\", ...) and a trailing `.', `!' or `?' are removed,
+and the first letter is capitalized, so \"Could you add a
+test?\" becomes \"Add a test\"."
+  (let* ((case-fold-search t)
+          (s (string-trim sentence))
+          (prefixes
+            (list
+              (concat "\\`\\(?:could\\|would\\|can\\|will\\|might\\|may"
+                      "\\|shall\\|should\\)[[:space:]]+"
+                      "\\(?:you[[:space:]]+\\)?\\(?:please[[:space:]]+\\)?"
+                      "\\(?:mind[[:space:]]+\\)?")
+              "\\`\\(?:please\\|kindly\\|consider\\|perhaps\\|maybe\\)[[:space:]]+"
+              "\\`\\(?:how about\\|what about\\)[[:space:]]+"
+              "\\`is it possible[[:space:]]+\\(?:to[[:space:]]+\\)?"
+              "\\`\\(?:do you think\\)[[:space:]]+\\(?:that[[:space:]]+\\)?")))
+    (dotimes (_ 2)
+      (dolist (prefix prefixes)
+        (setq s (replace-regexp-in-string prefix "" s))))
+    (setq s (replace-regexp-in-string "[.!?]+\\'" "" (string-trim s)))
+    (when (string-match "\\`[a-z]" s)
+      (setq s (concat (upcase (match-string 0 s)) (substring s 1))))
+    (let ((s (string-trim s)))
+      (unless (string-empty-p s) s))))
+
+(defun jira-todo--pr-follow-up-statement (body)
+  "Return the statement part of follow-up request BODY, or nil.
+Sentences with the follow-up marker removed that merely ask for
+a change (a question, or \"could you ...\", \"consider ...\")
+are dropped, so \"Follow-up: the cache never expires. Could
+you fix the TTL?\" yields \"the cache never expires.\".  When
+every sentence is such a request, the first one is returned
+with its request phrasing removed (see
+`jira-todo--pr-follow-up-dequestionify').  The result is a
+single whitespace-collapsed line."
+  (when (stringp body)
+    (let* ((sentences
+             (delq nil
+               (mapcar (lambda (sentence)
+                         (let ((sentence
+                                 (jira-todo--pr-follow-up-strip-marker sentence)))
+                           (unless (string-empty-p sentence) sentence)))
+                 (jira-todo--pr-follow-up-sentences body))))
+            (statements
+              (cl-remove-if #'jira-todo--pr-follow-up-question-sentence-p
+                sentences)))
+      (cond
+        (statements
+          (replace-regexp-in-string "[[:space:]]+" " "
+            (string-trim (mapconcat #'identity statements " "))))
+        (sentences
+          (jira-todo--pr-follow-up-dequestionify (car sentences)))))))
+
+(defun jira-todo--pr-follow-up-requests (comments)
+  "Return one plist per follow-up request in COMMENTS, oldest first.
+COMMENTS is as returned by `git-tools-pr-comments'.  A comment
+qualifies when its body matches `jira-todo-pr-follow-up-regexp';
+its statement is `jira-todo--pr-follow-up-statement'.  Requests
+with an empty statement, and later duplicates of a statement
+already seen (the same text again, e.g. quoted in a reply), are
+dropped.  Each plist has :author, :body, :url, :id, :kind,
+:path, :line, :created-at and :statement."
+  (let ((requests nil)
+         (seen nil))
+    (dolist (comment comments)
+      (let ((body (alist-get 'body comment)))
+        (when (jira-todo--pr-follow-up-comment-p body)
+          (let* ((statement (jira-todo--pr-follow-up-statement body))
+                  (key (when statement
+                         (downcase
+                           (replace-regexp-in-string
+                             "[[:space:]]+" " " (string-trim statement))))))
+            (when (and key (not (string-empty-p key)) (not (member key seen)))
+              (push key seen)
+              (push (list :author (alist-get 'author comment)
+                          :body body
+                          :url (alist-get 'url comment)
+                          :id (alist-get 'id comment)
+                          :kind (alist-get 'kind comment)
+                          :path (alist-get 'path comment)
+                          :line (alist-get 'line comment)
+                          :created-at (alist-get 'created-at comment)
+                          :statement statement)
+                    requests))))))
+    (sort requests
+      (lambda (a b)
+        (string< (or (plist-get a :created-at) "")
+          (or (plist-get b :created-at) ""))))))
+
+(defun jira-todo--branch-prefix-from-head (head-branch)
+  "Return the conventional-commit prefix of HEAD-BRANCH, or nil.
+The prefix is the segment before the first `/', but only when
+it is a known type: a conventional-commit type (build, chore,
+ci, docs, feat, fix, perf, refactor, revert, style, test) or a
+value of `jira-todo-branch-type-prefixes'.  Returned downcased,
+so \"fix/KEY_x\" yields \"fix\" and \"KEY_x\" yields nil."
+  (when (and (stringp head-branch)
+          (string-match "\\`\\([^/]+\\)/" head-branch))
+    (let* ((segment (downcase (match-string 1 head-branch)))
+            (known (append
+                     '("build" "chore" "ci" "docs" "feat" "fix" "perf"
+                       "refactor" "revert" "style" "test")
+                     (cl-remove-if-not
+                       #'stringp
+                       (mapcar (lambda (cell)
+                                 (and (stringp (cdr cell))
+                                   (downcase (cdr cell))))
+                         jira-todo-branch-type-prefixes)))))
+      (when (member segment known) segment))))
+
+(defun jira-todo--ticket-key-from-branch (branch)
+  "Return the ticket key in BRANCH, or nil.
+The key is the first `_'-separated token after any leading
+`prefix/', when it is all-caps letters, a hyphen and digits:
+\"feat/ENG-123_slug\" and \"ENG-123_slug\" yield \"ENG-123\",
+while \"feat/pr-42_slug\" yields nil."
+  (when (stringp branch)
+    (let* ((tail (replace-regexp-in-string "\\`[^/]+/" "" branch))
+            (candidate (car (split-string tail "_"))))
+      (when (let ((case-fold-search nil))
+              (string-match-p "\\`[A-Z]+-[0-9]+\\'" candidate))
+        candidate))))
+
+(defun jira-todo--pr-follow-up-branch
+    (statement ticket pr-number &optional prefix)
+  "Return a branch name for follow-up STATEMENT on PR-NUMBER.
+The slug follows a \"follow-up-\" marker after the ticket (or
+pr-NUMBER without one): TICKET_follow-up-slug, or
+feat/pr-NUMBER_follow-up-slug.  PREFIX (see
+`jira-todo--branch-prefix-from-head'), when given, comes first
+either way, so a pull request branched as fix/KEY_x gets
+fix/KEY_follow-up-slug follow-ups.  The slug is capped by
+`jira-todo--summary-slug'; an empty slug becomes
+TICKET_follow-up (or PREFIX/pr-NUMBER_follow-up)."
+  (let* ((slug (jira-todo--summary-slug statement))
+          (stem (cond
+                  ((and ticket (not (string-empty-p slug)))
+                    (format "%s_follow-up-%s" ticket slug))
+                  ((not (string-empty-p slug))
+                    (format "pr-%s_follow-up-%s" pr-number slug))
+                  (ticket (format "%s_follow-up" ticket))
+                  (t (format "pr-%s_follow-up" pr-number))))
+          (effective-prefix (or prefix (unless ticket "feat"))))
+    (git-tools-normalize-branch-name
+      (if effective-prefix
+          (format "%s/%s" effective-prefix stem)
+        stem))))
+
+(defun jira-todo--pr-follow-up-title (statement ticket)
+  "Return the commit title for STATEMENT, prefixed with TICKET when present."
+  (if (and ticket (not (string-empty-p ticket)))
+    (format "%s: %s" ticket statement)
+    statement))
+
+(defun jira-todo--under-review-home-p (dir)
+  "Return non-nil when DIR is under `git-tools-review-home'.
+Follow-up worktrees belong beside the development clone, as
+with `jira-todo-fetch', never in the review tree, which is
+only for reviewing other people's pull requests."
+  (when (and (stringp dir)
+          (stringp git-tools-review-home)
+          (not (string-empty-p git-tools-review-home)))
+    (string-prefix-p
+      (file-name-as-directory (expand-file-name git-tools-review-home))
+      (file-name-as-directory (expand-file-name dir)))))
+
+(defun jira-todo--pr-follow-up-repository (owner repo)
+  "Return the local repository to branch OWNER/REPO follow-ups in.
+Like `jira-todo-fetch', worktrees go beside the development
+clone, never under `git-tools-review-home'.  Order: 1. the
+current heading's Git Directory field, when it is in a git
+repository outside the review tree (a peer-review TODO's
+field points into it and is ignored); 2. the first local
+clone under `jira-todo-git-directory' (not review clones)
+whose origin is OWNER/REPO; 3. `jira-todo--base-repository',
+as used by `jira-todo-fetch'.  Signal a `user-error' when
+that fallback repository's origin is a different GitHub
+repository, or when only a review clone is available, rather
+than branching the wrong project silently."
+  (let* ((explicit (ignore-errors (jira-todo--heading-field "Git Directory")))
+          (explicit-repo (and explicit
+                           (not (jira-todo--under-review-home-p explicit))
+                           (git-tools--git-repo-p explicit)
+                           explicit))
+          (found
+            (cl-find-if
+              (lambda (dir)
+                (and (not (jira-todo--under-review-home-p dir))
+                  (jira-todo--origin-matches-p dir owner repo)))
+              (jira-todo--directory-candidates owner repo)))
+          (fallback (unless (or explicit-repo found)
+                      (jira-todo--base-repository)))
+          (fallback-repo (and fallback
+                           (not (jira-todo--under-review-home-p fallback))
+                           fallback))
+          (chosen (or explicit-repo found fallback-repo)))
+    (when fallback
+      (unless fallback-repo
+        (user-error
+          (concat "Repository %s is in the review directory %s; "
+                  "follow-ups go beside the development clone.  "
+                  "Clone %s/%s under `jira-todo-git-directory' or "
+                  "point this TODO's Git Directory at it")
+          (abbreviate-file-name fallback)
+          (abbreviate-file-name git-tools-review-home) owner repo))
+      (when-let* ((pair (ignore-errors
+                          (git-tools--pr-owner-repo
+                            (file-name-as-directory
+                              (expand-file-name fallback-repo))))))
+        (unless (and (string= (downcase (car pair)) (downcase owner))
+                  (string= (downcase (cdr pair)) (downcase repo)))
+          (user-error
+            (concat "Repository %s is %s/%s, not %s/%s; set "
+                    "`jira-todo-git-directory' or this TODO's Git "
+                    "Directory to a clone of %s/%s")
+            (abbreviate-file-name fallback-repo) (car pair) (cdr pair)
+            owner repo owner repo))))
+    (or chosen
+      (user-error
+        "No local clone of %s/%s outside the review directory %s; clone it under `jira-todo-git-directory'"
+        owner repo (abbreviate-file-name git-tools-review-home)))
+    (directory-file-name (expand-file-name chosen))))
+
+(defun jira-todo--format-pr-follow-up-entry (item pr-url pr-number ticket)
+  "Format one follow-up TODO from ITEM for PR-NUMBER at PR-URL.
+ITEM is a plist with :request (see
+`jira-todo--pr-follow-up-requests'), :branch, :title, :prompt
+and :git-directory.  The statement part of the request heads
+the TODO and its Title; the full original comment is kept in
+the Comment section for context.  The PR, PR Text and
+Slack/Teams messaging blocks mirror `jira-todo--format-output',
+keeping their `<PR-TBD>' and PTAL placeholders so
+`jira-todo-update-with-pr' can fill them in later."
+  (let* ((request (plist-get item :request))
+          (statement (plist-get request :statement))
+          (body (string-trim (or (plist-get request :body) "")))
+          (comment-url (plist-get request :url))
+          (author (plist-get request :author))
+          (kind (plist-get request :kind))
+          (path (plist-get request :path))
+          (line (plist-get request :line))
+          (source (concat (format "PR #%s %s comment" pr-number (or kind "issue"))
+                          (when (and (stringp path)
+                                  (not (string-empty-p path)))
+                            (format " at %s%s" path
+                              (if line (format ":%s" line) "")))))
+          (pr-text
+            (concat "PR Text:\n--begin--\n"
+              ;; Like `jira-todo--format-output': link the JIRA
+              ;; ticket when one is known, else the PR itself.
+              (if ticket
+                  (concat "## JIRA\n"
+                    (format "[%s](%s)\n" ticket
+                      (jira-todo--key-to-browse-url ticket)))
+                (concat "## PR\n"
+                  (format "[PR #%s](%s)\n" pr-number pr-url)))
+              (when (and (stringp comment-url)
+                      (not (string-empty-p comment-url)))
+                (format "[Comment%s](%s)\n"
+                  (if (and (stringp author) (not (string-empty-p author)))
+                      (format " by %s" author)
+                    "")
+                  comment-url))
+              "## Description\n"
+              statement "\n--end--\n")))
+    (concat
+      (format "*** TODO CR: %sFollow-up (PR #%s): %s\n"
+        (if ticket (concat ticket " ") "") pr-number statement)
+      "PR: <PR-TBD>\n"
+      (when (and (stringp comment-url) (not (string-empty-p comment-url)))
+        (format "Comment URL: %s\n" comment-url))
+      (when (and (stringp author) (not (string-empty-p author)))
+        (format "Author: %s\n" author))
+      (format "Source: %s\n" source)
+      (format "Branch: %s\n" (plist-get item :branch))
+      (format "Git Directory: %s\n"
+        (abbreviate-file-name (plist-get item :git-directory)))
+      (format "Title: %s\n" (plist-get item :title))
+      "Prompt:\n--begin--\n"
+      (plist-get item :prompt)
+      "--end--\n"
+      "Comment:\n--begin--\n"
+      body "\n--end--\n"
+      pr-text
+      (pcase jira-todo-pr-messaging-provider
+        ("slack" (jira-todo--format-slack-message statement))
+        ("teams" (jira-todo--format-teams-message statement))
+        (_ ""))
+      ":LOGBOOK:\n:END:\n")))
+
+(defun jira-todo--pr-follow-up-select-requests
+    (requests url base-repo candidates)
+  "Return the subset of REQUESTS selected from the numbered CANDIDATES.
+Show CANDIDATES (one numbered line per request in REQUESTS)
+with a prompt over the numbers in URL's repository BASE-REPO,
+prefilled with every number: accept as is to create all, or
+edit the comma-separated numbers to skip the rest (for
+example, a comment that only thanks and confirms the other
+follow-ups).  Signal a `user-error' when nothing is selected.
+The result keeps REQUESTS order.
+
+Read the numbers with `read-string' rather than
+`completing-read-multiple': the input is a list to edit in
+place, not candidates to pick, and completion UIs such as
+Vertico only get in the way of that.  An invalid number is
+reported and the prompt repeats with the typed input intact
+so it can be fixed."
+  (let* ((count (length requests))
+          (input (mapconcat #'number-to-string
+                    (number-sequence 1 count) ","))
+          kept)
+    (while (not kept)
+      (setq input
+            (read-string
+             (format (concat "Create follow-ups from %s in %s?\n"
+                             "%s\nNumbers to create "
+                             "(comma-separated, edit to skip): ")
+               url (abbreviate-file-name base-repo) candidates)
+             input))
+      (let* ((tokens (split-string input "[,[:space:]]+" t))
+              (invalid
+               (cl-remove-if
+                (lambda (token)
+                  (and (string-match-p "\\`[0-9]+\\'" token)
+                       (<= 1 (string-to-number token) count)))
+                tokens)))
+        (cond
+         ((null tokens)
+          (user-error "Aborted: no follow-ups selected"))
+         (invalid
+          (message "jira-todo: not a number from 1 to %d: %s"
+            count (mapconcat #'identity invalid ", ")))
+         (t
+          (setq kept
+                (cl-loop for request in requests for n from 1
+                         when (member (number-to-string n) tokens)
+                         collect request))))))
+    kept))
+
+;;;###autoload
+(defun jira-todo-fetch-pr-follow-ups (&optional url no-confirm)
+  "Create a worktree, branch and TODO for every follow-up comment on a PR.
+
+URL is a GitHub pull request URL, taken from the clipboard or
+the current heading when omitted (see
+`jira-todo--resolve-pr-url').  Point must be in an `org-mode'
+buffer, because the TODOs are inserted as headings.
+
+Every comment on the PR (conversation, review and inline, via
+`git-tools-pr-comments') whose body contains a follow-up
+marker (`jira-todo-pr-follow-up-regexp': \"follow-up\",
+\"Follow Up\", ...) becomes one follow-up.  Its statement part (see
+`jira-todo--pr-follow-up-statement': the request sentence
+dropped) seeds the TODO heading, branch name, empty-commit
+title and Prompt.  When the PR's head branch carries a
+conventional prefix (feat/, fix/, ...), follow-up branches
+inherit it (see `jira-todo--branch-prefix-from-head').  Like
+`jira-todo-fetch' with a prefix
+argument, each follow-up gets its own worktree beside the
+repository (see `jira-todo--worktree-plan' and
+`jira-todo-worktree-setup'): a new branch is created from
+main with an empty commit titled by the statement; an existing
+branch (local or on origin) is reused, with no empty commit.
+
+The repository is the heading's Git Directory, else a local
+clone of the PR's repository, else the repository
+`jira-todo-fetch' would use — never one in the review tree (see
+`jira-todo--pr-follow-up-repository').  Interactively, list the
+candidates numbered and let you select a subset (every number
+prefilled; edit to skip any, see
+`jira-todo--pr-follow-up-select-requests') unless
+`jira-todo-pr-follow-up-confirm' is nil or a prefix argument is
+given (NO-CONFIRM); non-interactive calls never prompt.  One
+TODO per selected follow-up is inserted above
+point, oldest first; the first follow-up's Prompt is copied to
+the kill ring, caveman-simplified, as in `jira-todo-fetch'.  A
+follow-up whose worktree cannot be planned still gets a TODO
+naming the base repository.  The PR, PR Text and messaging
+blocks keep the `<PR-TBD>' and PTAL placeholders of
+`jira-todo--format-output', for `jira-todo-update-with-pr'.
+Return the number of TODOs inserted."
+  (interactive (list nil current-prefix-arg))
+  (unless (derived-mode-p 'org-mode)
+    (user-error "Must be called from an org-mode TODO"))
+  (let* ((url (jira-todo--resolve-pr-url url))
+          (number (or (git-tools--github-pr-number url)
+                    (user-error "Not a GitHub pull request URL: %s" url)))
+          (owner-repo (jira-todo--pr-url-owner-repo url))
+          (owner (car owner-repo))
+          (repo (cdr owner-repo))
+          (head-branch
+            (or (ignore-errors
+                  (git-tools--pr-head-branch-via-gh owner repo number))
+              (ignore-errors
+                (git-tools--pr-head-branch-via-api owner repo number))))
+          (prefix (jira-todo--branch-prefix-from-head head-branch))
+          (ticket (or (ignore-errors
+                        (jira-todo--title-ticket-key
+                          (jira-todo--heading-field "Title")))
+                    (jira-todo--title-ticket-key
+                      (jira-todo--pr-raw-title url))
+                    (jira-todo--ticket-key-from-branch head-branch)))
+          (comments (git-tools-pr-comments owner repo number))
+          (requests (jira-todo--pr-follow-up-requests comments)))
+    (unless requests
+      (user-error "No follow-up comments found in %s" url))
+    (let* ((base-repo (jira-todo--pr-follow-up-repository owner repo))
+            (candidates
+              (mapconcat #'identity
+                (cl-loop for request in requests for n from 1 collecting
+                  (let* ((statement (plist-get request :statement))
+                          (author (plist-get request :author))
+                          (shown (if (> (length statement) 100)
+                                     (concat (substring statement 0 97) "...")
+                                   statement)))
+                    (format "%d. [%s%s] %s" n
+                      (or (plist-get request :kind) "issue")
+                      (if (and (stringp author)
+                            (not (string-empty-p author)))
+                        (concat " by " author)
+                        "")
+                      shown)))
+                "\n"))
+            (requests
+              (if (and (called-interactively-p 'any)
+                    jira-todo-pr-follow-up-confirm
+                    (not no-confirm))
+                  (jira-todo--pr-follow-up-select-requests
+                    requests url base-repo candidates)
+                requests))
+            (items nil)
+            (seen-branches nil))
+      (dolist (request requests)
+        (let* ((statement (plist-get request :statement))
+                (base-branch
+                  (jira-todo--pr-follow-up-branch
+                    statement ticket number prefix))
+                (branch base-branch))
+          ;; Two statements can slugify to the same capped branch
+          ;; name; suffix later ones so each gets its own worktree.
+          (let ((n 1)
+                 (candidate base-branch))
+            (while (assoc candidate seen-branches)
+              (setq n (1+ n)
+                candidate (format "%s-%d" base-branch n)))
+            (push (cons candidate statement) seen-branches)
+            (setq branch candidate))
+          (let* ((title (jira-todo--pr-follow-up-title statement ticket))
+                  (plan-error nil)
+                  (plan (condition-case err
+                          (jira-todo--worktree-plan base-repo branch)
+                          (error
+                            (setq plan-error (error-message-string err))
+                            nil)))
+                  (git-directory (or (and plan (plist-get plan :path))
+                                     base-repo))
+                  (comment-url (plist-get request :url))
+                  (prompt
+                    (concat
+                      (format "Under the %s directory in my current branch %s "
+                        (abbreviate-file-name git-directory) branch)
+                      (format "please implement this follow-up requested on %s: %s\n"
+                        url statement)
+                      (when (and (stringp comment-url)
+                              (not (string-empty-p comment-url)))
+                        (format "Source comment: %s\n" comment-url)))))
+            (push (list :request request :branch branch :title title
+                        :prompt prompt :git-directory git-directory
+                        :plan plan :plan-error plan-error)
+              items))))
+      (setq items (nreverse items))
+      (jira-todo--insert-todo-entry
+        (mapconcat (lambda (item)
+                     (jira-todo--format-pr-follow-up-entry
+                       item url number ticket))
+          items ""))
+      (when-let* ((first (car items)))
+        (kill-new (caveman-string (plist-get first :prompt))))
+      (let* ((planned (cl-remove-if-not
+                        (lambda (item) (plist-get item :plan)) items))
+              (unplanned (cl-remove-if
+                           (lambda (item) (plist-get item :plan)) items))
+              (ready 0)
+              (remaining (length planned)))
+        ;; Chain the setups: concurrent `git fetch'/`worktree add'
+        ;; processes in one repository can contend on git locks.
+        (cl-labels ((launch (items)
+                       (if (null items)
+                           (message (concat "jira-todo: PR follow-up worktrees: "
+                                           "%d ready, %d failed, %d not planned")
+                             ready (- (length planned) ready)
+                             (length unplanned))
+                         (jira-todo-worktree-setup
+                           (plist-get (car items) :plan)
+                           (plist-get (car items) :title)
+                           (lambda (ok _path)
+                             (setq remaining (1- remaining))
+                             (when ok (setq ready (1+ ready)))
+                             (launch (cdr items)))))))
+          (launch planned))
+        (message (concat "jira-todo: Inserted %d follow-up TODO(s) for PR #%s; "
+                        "first prompt copied to the kill ring%s")
+          (length items) number
+          (if unplanned
+            (format "; %d worktree(s) not planned: %s"
+              (length unplanned)
+              (mapconcat (lambda (item)
+                           (format "%s (%s)" (plist-get item :branch)
+                             (plist-get item :plan-error)))
+                unplanned "; "))
+            "")))
+      (length items))))
+
+;;; Renaming a TODO's branch and worktree
+
+(defun jira-todo--renamed-worktree-path (repo old-branch new-branch old-path)
+  "Return where OLD-PATH's worktree goes when OLD-BRANCH becomes NEW-BRANCH.
+The style of OLD-PATH is preserved: a `jira-todo-worktree-path'
+directory stays one for NEW-BRANCH, an old branch name with
+`/' replaced by `-' becomes the new one likewise, and a
+dropped conventional prefix stays dropped.  Anything else
+falls back
+to `jira-todo-worktree-path' for NEW-BRANCH in REPO."
+  (let ((old-dir (directory-file-name (expand-file-name old-path))))
+    (cond
+      ((jira-todo--same-path-p
+         old-dir (jira-todo-worktree-path repo old-branch))
+        (jira-todo-worktree-path repo new-branch))
+      ((equal (file-name-nondirectory old-dir)
+              (replace-regexp-in-string "[/\\]" "-" old-branch))
+        (expand-file-name
+          (replace-regexp-in-string "[/\\]" "-" new-branch)
+          (file-name-directory old-dir)))
+      ((equal (file-name-nondirectory old-dir)
+              (jira-todo--worktree-subdir old-branch))
+        (expand-file-name (jira-todo--worktree-subdir new-branch)
+          (file-name-directory old-dir)))
+      (t (jira-todo-worktree-path repo new-branch)))))
+
+(defun jira-todo--replace-literal-references
+    (text old new &optional allow-slash-after)
+  "Return TEXT with literal OLD replaced by NEW at name boundaries.
+An occurrence counts only when the characters before and after
+it are not name characters (`[A-Za-z0-9._/-]'; after OLD a `/'
+is allowed when ALLOW-SLASH-AFTER, for directory prefixes of
+file paths).  This keeps OLD-BRANCH from matching inside a
+longer branch name mentioned in the same text."
+  (if (or (not (stringp old)) (string-empty-p old))
+      text
+    (with-temp-buffer
+      (insert text)
+      (goto-char (point-min))
+      (while (search-forward old nil t)
+        (let* ((beg (match-beginning 0))
+                (end (match-end 0))
+                (before (and (> beg (point-min)) (char-before beg)))
+                (after (and (< end (point-max)) (char-after end)))
+                (bad-before
+                  (and before
+                    (string-match-p "[A-Za-z0-9._/-]"
+                      (char-to-string before))))
+                (bad-after
+                  (and after
+                    (string-match-p
+                      (if allow-slash-after "[A-Za-z0-9._-]"
+                        "[A-Za-z0-9._/-]")
+                      (char-to-string after)))))
+          (if (or bad-before bad-after)
+              (goto-char (1+ beg))
+            (replace-match new t t)
+            (goto-char (+ beg (length new))))))
+      (buffer-string))))
+
+(defun jira-todo--renamed-heading-text
+    (old-dir new-dir old-branch new-branch)
+  "Return the current heading with OLD-DIR/OLD-BRANCH references renamed.
+Both forms of OLD-DIR are replaced by NEW-DIR (absolute and
+abbreviated, directory first, since a worktree path contains the
+branch slug), then OLD-BRANCH by NEW-BRANCH at name boundaries."
+  (let ((text (jira-todo--heading-text)))
+    (unless (jira-todo--same-path-p old-dir new-dir)
+      (setq text (jira-todo--replace-literal-references
+                   text (expand-file-name old-dir)
+                   (expand-file-name new-dir) t))
+      (setq text (jira-todo--replace-literal-references
+                   text (abbreviate-file-name old-dir)
+                   (abbreviate-file-name new-dir) t)))
+    (unless (equal old-branch new-branch)
+      (setq text (jira-todo--replace-literal-references
+                   text old-branch new-branch)))
+    text))
+
+(defun jira-todo--update-buffers-after-worktree-move (old-dir new-dir)
+  "Retarget buffers visiting OLD-DIR to the same files under NEW-DIR.
+Buffers merely rooted in OLD-DIR (Dired, Magit) get the
+matching directory under NEW-DIR as `default-directory'."
+  (let* ((old-as-dir (file-name-as-directory (expand-file-name old-dir)))
+          (old-truename-as-dir
+            (file-name-as-directory (file-truename old-dir)))
+          ;; Not `file-in-directory-p': after the move the old
+          ;; path no longer exists, and truename resolution can
+          ;; then disagree with the expanded prefix.
+          (in-old-dir-p
+            (lambda (path)
+              (let ((expanded (expand-file-name path)))
+                (or (string-prefix-p old-as-dir expanded)
+                  (string-prefix-p old-truename-as-dir expanded)
+                  (string-prefix-p old-truename-as-dir
+                    (file-truename expanded)))))))
+    (dolist (buf (buffer-list))
+      (with-current-buffer buf
+        (when-let* ((file (buffer-file-name)))
+          (when (funcall in-old-dir-p file)
+            (let ((candidate (expand-file-name
+                               (file-relative-name file old-dir) new-dir)))
+              (when (file-exists-p candidate)
+                (set-visited-file-name candidate t)))))
+        (let ((dir (expand-file-name default-directory)))
+          (when (or (jira-todo--same-path-p dir old-dir)
+                  (funcall in-old-dir-p dir))
+            (setq default-directory
+              (file-name-as-directory
+                (expand-file-name
+                  (file-relative-name dir old-dir) new-dir)))))))))
+
+;;;###autoload
+(defun jira-todo-rename-worktree-branch (&optional new-branch new-directory)
+  "Rename the branch and worktree of the current TODO, updating its text.
+Point must be in an `org-mode' TODO whose Branch field names
+the branch checked out in its Git Directory; otherwise signal
+before changing anything.  NEW-BRANCH is normalized with
+`git-tools-normalize-branch-name'; interactively it is read
+with the current branch prefilled, so the slug can be edited
+in place.  Signal when NEW-BRANCH already exists locally or
+on origin.
+
+A linked worktree is moved with `git worktree move' to the
+directory derived for NEW-BRANCH (see
+`jira-todo--renamed-worktree-path'), or to NEW-DIRECTORY when
+given (a prefix argument prompts for it).  The main worktree
+is not moved, only its branch renamed; a rename that leaves
+the derived directory unchanged (only the prefix changed)
+likewise only renames the branch.
+
+After the git changes succeed, every reference in the heading
+subtree is rewritten: the old directory (absolute and
+abbreviated forms) and the old branch name at name boundaries,
+covering the Branch and Git Directory fields and the Prompt.
+Buffers visiting files under the old directory are retargeted
+to the moved files.  The Title and statement are unchanged.
+This is a local rename: an origin/OLD-BRANCH remote branch is
+left alone and noted in the message.  Return NEW-BRANCH."
+  (interactive
+    (let* ((fields (ignore-errors (jira-todo--heading-fields)))
+            (old (cdr (assoc "Branch" fields))))
+      (unless (and old (not (string-empty-p old)))
+        (user-error "No Branch field in current TODO"))
+      (list (read-string "New branch name: " old)
+            (when current-prefix-arg
+              (read-string "New worktree directory (blank to derive): "
+                "")))))
+  (unless (derived-mode-p 'org-mode)
+    (user-error "Must be called from an org-mode TODO"))
+  (let* ((fields (jira-todo--heading-fields))
+          (old-branch (jira-todo--heading-field "Branch" fields))
+          (old-dir-field (jira-todo--heading-field "Git Directory" fields))
+          (new-directory
+            (let ((dir (and (stringp new-directory)
+                         (string-trim new-directory))))
+              (unless (or (null dir) (string-empty-p dir)) dir)))
+          (new-branch
+            (let ((branch (and (stringp new-branch)
+                            (git-tools-normalize-branch-name
+                              (string-trim new-branch)))))
+              (when (or (null branch) (string-empty-p branch))
+                (user-error "No new branch name given"))
+              branch)))
+    (unless old-branch
+      (user-error "No Branch field in current TODO"))
+    (unless old-dir-field
+      (user-error "No Git Directory field in current TODO"))
+    (let* ((old-dir (directory-file-name (expand-file-name old-dir-field)))
+            (repo-main (or (jira-todo--repo-main-worktree old-dir)
+                         (user-error "%s is not in a git repository"
+                           (abbreviate-file-name old-dir))))
+            (current (git-tools-current-branch-name old-dir))
+            (linked-p (not (jira-todo--same-path-p old-dir repo-main)))
+            (target-dir
+              (directory-file-name
+                (expand-file-name
+                  (or new-directory
+                    (and linked-p
+                      (jira-todo--renamed-worktree-path
+                        repo-main old-branch new-branch old-dir))
+                    old-dir)))))
+      (unless (equal current old-branch)
+        (user-error
+          "TODO Branch is %s but %s is on %s; fix the TODO first"
+          old-branch (abbreviate-file-name old-dir)
+          (or current "(detached HEAD)")))
+      (when (and (not (equal new-branch old-branch))
+              (git-tools-branch-p new-branch repo-main))
+        (user-error "Branch %s already exists" new-branch))
+      (when (and (not (jira-todo--same-path-p target-dir old-dir))
+              (file-exists-p target-dir))
+        (user-error "Target worktree directory already exists: %s"
+          target-dir))
+      (let ((remote-old-p
+              (jira-todo--git-ok-p repo-main "show-ref" "--verify" "--quiet"
+                (concat "refs/remotes/origin/" old-branch)))
+             (branch-moved nil))
+        (condition-case err
+            (progn
+              (unless (equal new-branch old-branch)
+                (jira-todo--git-checked old-dir "branch" "-m"
+                  old-branch new-branch)
+                (setq branch-moved t))
+              (unless (jira-todo--same-path-p target-dir old-dir)
+                (make-directory (file-name-directory target-dir) t)
+                (jira-todo--git-checked repo-main "worktree" "move"
+                  old-dir target-dir)))
+          (error
+            (when branch-moved
+              (ignore-errors
+                (jira-todo--git-checked old-dir "branch" "-m"
+                  new-branch old-branch)))
+            (user-error "%s" (error-message-string err))))
+        (unless (jira-todo--same-path-p target-dir old-dir)
+          (jira-todo--update-buffers-after-worktree-move old-dir target-dir))
+        (jira-todo--replace-heading-text
+          (jira-todo--renamed-heading-text
+            old-dir target-dir old-branch new-branch))
+        (message (concat "jira-todo: Renamed branch %s -> %s%s%s")
+          old-branch new-branch
+          (if (jira-todo--same-path-p target-dir old-dir)
+              "; worktree directory unchanged"
+            (format "; worktree moved to %s"
+              (abbreviate-file-name target-dir)))
+          (if remote-old-p
+              (format "; origin/%s left unchanged" old-branch)
+            ""))
+        new-branch))))
+
+;;; Deleting a TODO's branch and worktree
+
+(defun jira-todo--kill-buffers-under-dir (dir)
+  "Kill buffers visiting files under DIR or rooted in DIR.
+DIR no longer exists when this runs (its worktree was removed), so
+the truename check mirrors the one in
+`jira-todo--update-buffers-after-worktree-move'.  The current
+buffer is never killed; the caller refuses to remove a worktree
+containing it."
+  (let* ((dir-as-dir (file-name-as-directory (expand-file-name dir)))
+          (truename-as-dir (file-name-as-directory (file-truename dir)))
+          (in-dir-p
+            (lambda (path)
+              (let ((expanded (expand-file-name path)))
+                (or (string-prefix-p dir-as-dir expanded)
+                  (string-prefix-p truename-as-dir expanded)
+                  (string-prefix-p truename-as-dir
+                    (file-truename expanded)))))))
+    (dolist (buf (buffer-list))
+      (unless (eq buf (current-buffer))
+        (with-current-buffer buf
+          (when (or (and (buffer-file-name)
+                      (funcall in-dir-p (buffer-file-name)))
+                 (funcall in-dir-p default-directory))
+            (kill-buffer buf)))))))
+
+;;;###autoload
+(defun jira-todo-delete-worktree-branch (&optional force force-branch)
+  "Delete the worktree and local branch named by the current TODO.
+Point must be in an `org-mode' TODO whose Branch field names a
+branch in its Git Directory; signal before changing anything when
+either field is missing, when Git Directory is not in a git
+repository, or when the TODO disagrees with git about where the
+branch is checked out.  Branch and Git Directory are taken from
+the TODO as written; no other repository is searched.
+
+What is deleted depends on where Git Directory sits:
+
+  linked worktree: `git worktree remove' the directory, then
+  delete the local branch.
+  main worktree, on the branch: `git switch' the main worktree
+  to the repository's main branch (`git-tools-main-branch-name'),
+  then delete the local branch.
+  main worktree, on another branch: just delete the local branch.
+
+Git Directory may name a subdirectory of the worktree; the
+worktree root is what gets removed.  Refuse to delete the
+repository's main branch.  Only the local branch is deleted; an
+origin/BRANCH remote branch is left alone and noted in the
+message.  The TODO entry itself is unchanged.
+
+Deletion uses plain `git worktree remove' and `git branch -d'
+unless forced.  Interactively, a refusal offers a forced retry (with
+`--force' for the worktree, `-D' for the branch); non-interactive
+calls get no offers, so a refused worktree removal signals before
+changing anything, while a refused branch deletion leaves the
+branch in place.  Buffers visiting files under a removed
+worktree are killed.
+
+Interactively, confirm first.  A prefix argument (FORCE) removes
+the worktree with `--force' without being offered it; a double
+prefix argument (FORCE-BRANCH) also force-deletes the branch
+with `-D' without trying `-d' first.  Return t when the branch
+was deleted, nil when it was kept."
+  (interactive
+    (list (and current-prefix-arg t)
+      (and current-prefix-arg
+           (>= (prefix-numeric-value current-prefix-arg) 16) t)))
+  (unless (derived-mode-p 'org-mode)
+    (user-error "Must be called from an org-mode TODO"))
+  (let* ((fields (jira-todo--heading-fields))
+          (branch (jira-todo--heading-field "Branch" fields))
+          (dir-field (jira-todo--heading-field "Git Directory" fields)))
+    (unless branch
+      (user-error "No Branch field in current TODO"))
+    (unless dir-field
+      (user-error "No Git Directory field in current TODO"))
+    (let* ((dir (directory-file-name (expand-file-name dir-field)))
+            (repo-main (or (jira-todo--repo-main-worktree dir)
+                         (user-error "%s is not in a git repository"
+                           (abbreviate-file-name dir))))
+            (current (git-tools-current-branch-name dir))
+            (main-branch (git-tools-main-branch-name repo-main))
+            (worktrees (jira-todo--worktree-list repo-main))
+            (linked-entry
+              (cl-find-if
+                (lambda (w)
+                  (when-let* ((path (plist-get w :path)))
+                    (and (not (jira-todo--same-path-p path repo-main))
+                      (or (jira-todo--same-path-p dir path)
+                        (file-in-directory-p
+                          (file-truename (expand-file-name dir))
+                          (expand-file-name path))))))
+                worktrees))
+            (worktree-dir
+              (and linked-entry
+                (directory-file-name
+                  (expand-file-name (plist-get linked-entry :path)))))
+            (checked-out
+              (when-let* ((entry (cl-find-if
+                                   (lambda (w)
+                                     (equal (plist-get w :branch) branch))
+                                   worktrees)))
+                (plist-get entry :path)))
+            (local-p (jira-todo--git-ok-p repo-main "show-ref" "--verify"
+                         "--quiet" (concat "refs/heads/" branch)))
+            (remote-p (jira-todo--git-ok-p repo-main "show-ref" "--verify"
+                           "--quiet" (concat "refs/remotes/origin/" branch)))
+            (interactive-p (called-interactively-p 'interactive))
+            ;; What deletion means here; see the docstring.
+            (kind (cond (linked-entry 'linked)
+                        ((equal current branch) 'main-switch)
+                        (t 'branch-only))))
+      ;; Validations: nothing changes until every check passes.
+      (when (and main-branch (equal branch main-branch))
+        (user-error "Refusing to delete %s, the main branch of %s"
+          branch (abbreviate-file-name repo-main)))
+      (cond
+        ((eq kind 'linked)
+          (unless (equal current branch)
+            (user-error
+              "TODO Branch is %s but %s is on %s; fix the TODO first"
+              branch (abbreviate-file-name dir)
+              (or current "(detached HEAD)"))))
+        ((eq kind 'main-switch)
+          (unless main-branch
+            (user-error "Could not determine main branch for repo in %s"
+              (abbreviate-file-name repo-main))))
+        (t                        ; branch-only
+          (when (and checked-out
+                  (not (jira-todo--same-path-p checked-out repo-main)))
+            (user-error
+              "Branch %s is checked out in %s, not %s; fix the TODO first"
+              branch (abbreviate-file-name checked-out)
+              (abbreviate-file-name dir)))
+          (unless local-p
+            (user-error "Branch %s does not exist in %s"
+              branch (abbreviate-file-name repo-main)))))
+      (when (and (eq kind 'linked)
+              (or (and (buffer-file-name)
+                    (file-in-directory-p
+                      (expand-file-name (buffer-file-name)) worktree-dir))
+                (file-in-directory-p
+                  (expand-file-name default-directory) worktree-dir)))
+        (user-error "Cannot delete the worktree containing this buffer: %s"
+          (abbreviate-file-name worktree-dir)))
+      (when (and interactive-p
+              (not (y-or-n-p
+                     (pcase kind
+                       ('linked
+                         (format
+                           "Remove worktree %s and delete local branch %s? "
+                           (abbreviate-file-name worktree-dir) branch))
+                       ('main-switch
+                         (format
+                           "Switch %s to %s and delete local branch %s? "
+                           (abbreviate-file-name repo-main) main-branch branch))
+                       (_
+                         (format "Delete local branch %s in %s? "
+                           branch (abbreviate-file-name repo-main)))))))
+        (user-error "Deletion cancelled"))
+      (let ((prefix (pcase kind
+                      ('linked
+                        (format "Removed worktree %s"
+                          (abbreviate-file-name worktree-dir)))
+                      ('main-switch
+                        (format "Switched %s to %s"
+                          (abbreviate-file-name repo-main) main-branch))
+                      (_ nil)))
+             (remote-note
+               (if remote-p (format "; origin/%s left unchanged" branch) "")))
+        (pcase kind
+          ('linked
+            (let ((result
+                    (apply #'jira-todo--git-output repo-main
+                      (append '("worktree" "remove")
+                        (and force '("--force")) (list worktree-dir)))))
+              (when (and (not (zerop (car result))) (not force) interactive-p
+                      (y-or-n-p (format "%s\nForce removal? " (cdr result))))
+                (setq result (jira-todo--git-output repo-main
+                               "worktree" "remove" "--force" worktree-dir)))
+              (unless (zerop (car result))
+                (user-error "Removing worktree %s failed: %s"
+                  (abbreviate-file-name worktree-dir) (cdr result))))
+            (jira-todo--kill-buffers-under-dir worktree-dir))
+          ('main-switch
+            (let ((result (jira-todo--git-output repo-main
+                            "switch" main-branch)))
+              (unless (zerop (car result))
+                (user-error "Could not switch %s to %s: %s"
+                  (abbreviate-file-name repo-main) main-branch
+                  (cdr result))))))
+        (let* ((result (jira-todo--git-output repo-main "branch"
+                         (if force-branch "-D" "-d") branch))
+                (deleted (zerop (car result))))
+          (when (and (not deleted) (not force-branch) interactive-p
+                  (y-or-n-p (format "%s\nForce-delete branch %s anyway? "
+                               (cdr result) branch)))
+            (setq result (jira-todo--git-output repo-main
+                           "branch" "-D" branch))
+            (setq deleted (zerop (car result))))
+          (message "jira-todo: %s"
+            (if deleted
+              (format "%sdeleted branch %s%s"
+                (if prefix (concat prefix " and ") "") branch remote-note)
+              (format "%sbranch %s kept: %s"
+                (if prefix (concat prefix "; ") "") branch (cdr result))))
+          deleted)))))
 
 (provide 'jira-todo)
 ;;; jira-todo.el ends here

@@ -22,6 +22,7 @@
 (require 'magit)
 (require 'vc-git)
 (require 'subr-x)
+(require 'json)
 
 ;; Keep `user-full-name'/`user-mail-address' in sync with the current
 ;; repo's git config (falling back to Emacs' original values outside
@@ -98,7 +99,7 @@ submodules correctly."
 ;;;###autoload
 (defun git-tools-project-name (&optional path)
   "Return the git repo directory containing specified PATH.
-If PATH is nil, use `default-directory`. When called interactively,
+If PATH is nil, use `default-directory'.  When called interactively,
 prompt for a directory and print the project name."
   (interactive (list (read-directory-name "Directory: " default-directory)))
   (let* ((target-path (or path default-directory))
@@ -414,11 +415,11 @@ is going on in the repo."
 (defun git-tools-discard-unstaged-changes (&optional parent-dir force)
   "Discard all unstaged commits in git subdirectories under PARENT-DIR.
 
-If PARENT-DIR is nil, defaults to `~/Projects'. If FORCE is non-nil,
+If PARENT-DIR is nil, defaults to `~/Projects'.  If FORCE is non-nil,
 the function skips the confirmation prompt; otherwise, it asks for
 confirmation for each repository with options: `y' (yes), `n' (no),
-or `!' (yes to all remaining). The results are displayed in the
-`*Git Discarded Unstaged Changes*' buffer. Untracked files and
+or `!' (yes to all remaining).  The results are displayed in the
+`*Git Discarded Unstaged Changes*' buffer.  Untracked files and
 staged changes are not affected."
   (interactive "P")
   (let* ((parent-dir (or parent-dir
@@ -477,7 +478,7 @@ staged changes are not affected."
   "List subdirectories under PARENT-DIR with untracked files.
 
 List subdirectories under PARENT-DIR (default '~/Projects')
-with files untracked by git. Displays results in a new buffer."
+with files untracked by git.  Displays results in a new buffer."
   (interactive)
   (let* ((parent-dir (or parent-dir
                        (expand-file-name
@@ -525,7 +526,7 @@ with files untracked by git. Displays results in a new buffer."
   "List subdirectories under PARENT-DIR with work.
 
 List subdirectories under PARENT-DIR (default '~/Projects')
-with unstaged Git changes. Displays results in a new buffer."
+with unstaged Git changes.  Displays results in a new buffer."
   (interactive)
   (let* ((parent-dir (or parent-dir
                        (expand-file-name
@@ -566,7 +567,7 @@ with unstaged Git changes. Displays results in a new buffer."
   "List subdirectories under PARENT-DIR with non-main branches.
 
 List subdirectories under PARENT-DIR (default '~/Projects')
-with non-main branches. Displays results in a new buffer."
+with non-main branches.  Displays results in a new buffer."
   (interactive)
   (let* ((parent-dir (or parent-dir
                        (expand-file-name
@@ -671,9 +672,9 @@ Skips non-Git directories and symbolic links."
 (defun git-tools-update-yaml-file (current-file file variable value)
   "Set all instances of VARIABLE to VALUE in YAML FILE.
 Scans FILE line by line for lines containing
-VARIABLE. The next line must start
-with `value: '. Replaces everything after `value: ' with
-VALUE, preserving formatting. Edits FILE in place.
+VARIABLE.  The next line must start
+with `value: '.  Replaces everything after `value: ' with
+VALUE, preserving formatting.  Edits FILE in place.
 CURRENT-FILE is expected to prevent killing open buffer,
 
 Return t if any changes made, nil otherwise."
@@ -722,7 +723,7 @@ Return t if any changes made, nil otherwise."
             (value (read-string "Set to: " default-value)))
       (list variable value)))
   (let* ((project-root (or (git-tools--project-root)
-                         (error "No project root found. Ensure a project is active")))
+                         (error "No project root found; ensure a project is active")))
           (project-name (git-tools-project-name project-root))
           (project-files (git-tools--project-files project-root))
           (updates-made nil)
@@ -970,8 +971,8 @@ Accepts the symbols `commits', `name', `created-asc',
 (defun git-tools--sorted-author-weights (&optional directory sort pathspec)
   "Return author weights for DIRECTORY, sorted by SORT.
 SORT is a symbol selecting the sort key and direction; see
-`git-tools--normalize-sort'. PATHSPEC is passed to
-`git-tools--author-weights'. Each element is (EMAIL . PLIST) with
+`git-tools--normalize-sort'.  PATHSPEC is passed to
+`git-tools--author-weights'.  Each element is (EMAIL . PLIST) with
 `:commits', `:first', `:last' and `:name' keys."
   (let* ((sort-key (git-tools--normalize-sort sort))
           (alist (git-tools--author-weights directory pathspec))
@@ -1669,13 +1670,177 @@ git@github-lb:owner/repo.git where `github-lb' is a Host alias in
 
 (defun git-tools--pr-head-branch (directory pr-number)
   "Return PR-NUMBER's actual head branch name for the repo in DIRECTORY.
-Tries `gh' first, then the GitHub REST API. Returns nil if both fail."
+Tries `gh' first, then the GitHub REST API.  Returns nil if both fail."
   (let* ((owner-repo (git-tools--pr-owner-repo directory))
           (owner (car owner-repo))
           (repo (cdr owner-repo)))
     (when (and owner repo)
       (or (git-tools--pr-head-branch-via-gh owner repo pr-number)
         (git-tools--pr-head-branch-via-api owner repo pr-number)))))
+
+(defun git-tools--json-read-string (string)
+  "Parse STRING as JSON with alist objects and vector arrays."
+  (let ((json-object-type 'alist)
+        (json-array-type 'vector)
+        (json-key-type 'symbol))
+    (json-read-from-string string)))
+
+(defun git-tools--pr-comment-field (comment key)
+  "Return COMMENT's value for KEY, or nil for a missing/`null' value.
+COMMENT is an alist from `json-read' with symbol keys.  A JSON
+`null' reads as `:json-null', which callers should see as nil."
+  (let ((value (alist-get key comment)))
+    (unless (eq value :json-null)
+      value)))
+
+(defun git-tools--normalize-pr-comment (comment kind)
+  "Return COMMENT normalized as an alist, or nil when it has no body.
+KIND is `issue', `review' or `inline'.  COMMENT uses either the
+`gh pr view' shape (`author'.login, `url', `createdAt') or the
+REST shape (`user'.login, `html_url', `created_at'); both are
+read.  The result has keys `kind', `author', `body', `url',
+`id', `created-at', `path' and `line' (`path'/`line' only occur
+on inline comments, and `line' falls back to `start_line')."
+  (let ((body (git-tools--pr-comment-field comment 'body)))
+    (when (and (stringp body) (not (string-empty-p (string-trim body))))
+      (let* ((author-obj (git-tools--pr-comment-field comment 'author))
+             (user-obj (git-tools--pr-comment-field comment 'user))
+             (author (or (and (listp author-obj)
+                           (alist-get 'login author-obj))
+                      (and (listp user-obj)
+                        (alist-get 'login user-obj))))
+             ;; REST objects carry both an API `url' and the web
+             ;; `html_url'; `gh pr view' objects only carry `url',
+             ;; which there is already the web URL.  Prefer web.
+             (url (or (git-tools--pr-comment-field comment 'html_url)
+                    (git-tools--pr-comment-field comment 'url)))
+             (created (or (git-tools--pr-comment-field comment 'createdAt)
+                        (git-tools--pr-comment-field comment 'created_at)
+                        (git-tools--pr-comment-field comment 'submittedAt)
+                        (git-tools--pr-comment-field comment 'submitted_at))))
+        `((kind . ,kind)
+          (author . ,(if (stringp author) author ""))
+          (body . ,body)
+          (url . ,(if (stringp url) url ""))
+          (id . ,(git-tools--pr-comment-field comment 'id))
+          (created-at . ,(if (stringp created) created ""))
+          (path . ,(git-tools--pr-comment-field comment 'path))
+          (line . ,(or (git-tools--pr-comment-field comment 'line)
+                    (git-tools--pr-comment-field comment 'start_line))))))))
+
+(defun git-tools--pr-comments-normalized (comments kind)
+  "Return COMMENTS (a JSON array) normalized with KIND, dropping empty bodies."
+  (delq nil (seq-map (lambda (comment)
+                       (git-tools--normalize-pr-comment comment kind))
+              (or comments []))))
+
+(defun git-tools--pr-list-via-gh (owner repo number suffix kind)
+  "Return one `gh api' comment list for PR NUMBER in OWNER/REPO.
+Return nil on failure.  SUFFIX is a format string like
+\"pulls/%s/comments\" taking NUMBER.  Uses `--paginate --slurp', so
+every page is returned.  Entries are normalized with KIND, as in
+`git-tools--normalize-pr-comment'."
+  (when (executable-find "gh")
+    (with-temp-buffer
+      (when (zerop (ignore-errors
+                     (call-process "gh" nil t nil
+                       "api" (format "repos/%s/%s/%s?per_page=100"
+                               owner repo (format suffix number))
+                       "--paginate" "--slurp")))
+        (let ((pages (ignore-errors
+                       (git-tools--json-read-string (buffer-string)))))
+          (when (vectorp pages)
+            (apply #'append
+              (seq-map (lambda (page)
+                         (git-tools--pr-comments-normalized page kind))
+                pages))))))))
+
+(defun git-tools-pr-comments-via-gh (owner repo number)
+  "Return every comment on PR NUMBER in OWNER/REPO via `gh', or nil.
+Nil when `gh' is unavailable or its pull-request lookup fails.
+Conversation comments come from `gh pr view'; review and inline
+comments come from `gh api' lists, whose entries carry comment
+URLs (falling back to the `gh pr view' reviews, which have
+none).  A failed list lookup drops only that list."
+  (when (executable-find "gh")
+    (with-temp-buffer
+      (when (zerop (ignore-errors
+                     (call-process "gh" nil t nil
+                       "pr" "view" (format "%s" number)
+                       "--repo" (format "%s/%s" owner repo)
+                       "--json" "comments,reviews")))
+        (let ((data (ignore-errors
+                      (git-tools--json-read-string (buffer-string)))))
+          (when data
+            (append
+              (git-tools--pr-comments-normalized
+                (alist-get 'comments data) 'issue)
+              (or (git-tools--pr-list-via-gh
+                    owner repo number "pulls/%s/reviews" 'review)
+                (git-tools--pr-comments-normalized
+                  (alist-get 'reviews data) 'review))
+              (git-tools--pr-list-via-gh
+                owner repo number "pulls/%s/comments" 'inline))))))))
+
+(defun git-tools--pr-comment-list-via-api (owner repo number suffix kind)
+  "Return PR NUMBER comments from OWNER/REPO's REST list endpoint.
+Return nil on failure.  SUFFIX is a format string like
+\"issues/%s/comments\" taking
+NUMBER; `?per_page=100' is appended, so only the first 100
+entries are returned.  KIND is passed to
+`git-tools--normalize-pr-comment'."
+  (condition-case nil
+      (let (result)
+        (with-current-buffer
+            (url-retrieve-synchronously
+              (format "https://api.github.com/repos/%s/%s/%s?per_page=100"
+                owner repo (format suffix number))
+              t t 30)
+          (unwind-protect
+              (progn
+                (goto-char (point-min))
+                (when (re-search-forward "\n\n" nil t)
+                  (let* ((json-object-type 'alist)
+                          (json-array-type 'vector)
+                          (json-key-type 'symbol)
+                          (data (json-read)))
+                    (when (vectorp data)
+                      (setq result
+                        (git-tools--pr-comments-normalized data kind))))))
+            (kill-buffer)))
+        result)
+    (error nil)))
+
+(defun git-tools-pr-comments-via-api (owner repo number)
+  "Return every comment on PR NUMBER in OWNER/REPO via the GitHub REST API.
+
+Unauthenticated, like `git-tools--pr-head-branch-via-api', so
+this is only a fallback for public repositories (or hosts whose
+API needs no auth); prefer `git-tools-pr-comments-via-gh'.
+Only the first 100 entries of each list (issue comments, inline
+review comments, reviews) are returned.  Nil when every lookup
+fails."
+  (append
+    (git-tools--pr-comment-list-via-api
+      owner repo number "issues/%s/comments" 'issue)
+    (git-tools--pr-comment-list-via-api
+      owner repo number "pulls/%s/comments" 'inline)
+    (git-tools--pr-comment-list-via-api
+      owner repo number "pulls/%s/reviews" 'review)))
+
+;;;###autoload
+(defun git-tools-pr-comments (owner repo number)
+  "Return every comment on PR NUMBER in OWNER/REPO, oldest lists first.
+
+Tries `git-tools-pr-comments-via-gh' (authenticated, all pages)
+first, then `git-tools-pr-comments-via-api' (unauthenticated,
+first 100 entries per list).  Each entry is an alist as in
+`git-tools--normalize-pr-comment'; state-only reviews with an
+empty body are omitted.  Return nil when no comments could be
+fetched, or the pull request has none.  Callers that need
+chronological order across kinds should sort by `created-at'."
+  (or (git-tools-pr-comments-via-gh owner repo number)
+    (git-tools-pr-comments-via-api owner repo number)))
 
 ;;;###Autoload
 (defun git-tools-review-prompt (directory branch pr-url main)
@@ -2370,7 +2535,8 @@ Interactively, a prefix argument prompts for the worktree directory."
       (file-name-as-directory dest))))
 
 ;;;###autoload
-(defun git-tools-worktree-delete (&optional path force directory)
+(defun git-tools-worktree-delete
+    (&optional path force directory force-branch)
   "Remove the worktree at PATH.
 
 PATH defaults to a worktree chosen with `completing-read' from the
@@ -2379,13 +2545,19 @@ linked worktrees of the repository in DIRECTORY, resolved by
 Refuse to remove the worktree containing `default-directory'.  When
 FORCE is non-nil, pass `--force' so a
 dirty or locked worktree is removed; otherwise, if git refuses,
-offer to retry with force.
+offer to retry with force.  FORCE-BRANCH likewise force-deletes
+the local branch with `git branch -D' without asking.
 
 After removal, kill buffers visiting files under PATH and offer to
-delete the worktree's local branch with `git branch -d'.
+delete the worktree's local branch with `git branch -d'; if that
+refuses (for example, the branch is not fully merged), offer to
+force-delete it with `-D'.
 
-Interactively, confirm first, and a prefix argument sets FORCE."
-  (interactive (list nil current-prefix-arg))
+Interactively, confirm first, a prefix argument sets FORCE, and a
+double prefix argument also sets FORCE-BRANCH."
+  (interactive
+    (list nil current-prefix-arg nil
+      (and (>= (prefix-numeric-value current-prefix-arg) 16) t)))
   (let* ((interactive-p (called-interactively-p 'interactive))
           (buffer-directory (git-tools--default-directory))
           (root (git-tools-resolve-repository directory t))
@@ -2439,12 +2611,27 @@ Interactively, confirm first, and a prefix argument sets FORCE."
           (kill-buffer buf))))
     (message "Removed worktree %s" (abbreviate-file-name target))
     (when (and branch (magit-branch-p branch)
-            (y-or-n-p (format "Also delete local branch `%s'? " branch)))
-      (let ((result (git-tools--git-output "branch" "-d" branch)))
-        (if (zerop (car result))
-          (message "Removed worktree and deleted branch `%s'" branch)
-          (message "Worktree removed; branch `%s' kept: %s"
-            branch (cdr result)))))
+            (or force-branch
+              (y-or-n-p (format "Also delete local branch `%s'? " branch))))
+      (let* ((result (git-tools--git-output
+                       "branch" (if force-branch "-D" "-d") branch)))
+        (cond
+          ((zerop (car result))
+            (message "Removed worktree and deleted branch `%s'%s"
+              branch (if force-branch " (forced)" "")))
+          ((and (not force-branch)
+             (y-or-n-p
+               (format "%s\nForce-delete branch `%s' anyway? "
+                 (cdr result) branch)))
+            (let ((forced (git-tools--git-output "branch" "-D" branch)))
+              (if (zerop (car forced))
+                  (message "Removed worktree and force-deleted branch `%s'"
+                    branch)
+                (message "Worktree removed; branch `%s' kept: %s"
+                  branch (cdr forced)))))
+          (t
+            (message "Worktree removed; branch `%s' kept: %s"
+              branch (cdr result))))))
     (when (fboundp 'magit-refresh)
       (magit-refresh))
     t))
