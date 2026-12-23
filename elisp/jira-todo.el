@@ -902,7 +902,9 @@ another worktree at :path), `local' (`git switch BRANCH') or `remote'
   "Switch the repository in PLAN to its existing branch without blocking.
 PLAN comes from `jira-todo--existing-branch-plan'.  Nothing is
 created except, for an origin-only branch, the local branch that
-tracks it; no commit is made and nothing is forced, so a dirty
+tracks it; a local branch with no upstream whose origin
+counterpart is already known is set to track origin/BRANCH.
+No commit is made and nothing is forced, so a dirty
 working tree that blocks the switch is reported, not overwritten.
 ON-DONE, when non-nil, is called with OK and the checkout path."
   (let* ((repo (plist-get plan :repo))
@@ -926,8 +928,13 @@ ON-DONE, when non-nil, is called with OK and the checkout path."
       ('elsewhere
         (funcall done t "Branch %s is checked out in %s; not switching %s"
           branch (abbreviate-file-name path) (abbreviate-file-name repo)))
-      ('local (funcall switch (list "switch" branch)))
+      ('local
+        ;; Fill in origin tracking when BRANCH has no upstream
+        ;; and origin/BRANCH is already known; no fetch here.
+        (git-tools--ensure-branch-tracks-origin repo branch)
+        (funcall switch (list "switch" branch)))
       ('remote
+        (git-tools--ensure-origin-fetch-refspec repo)
         (jira-todo--git-async repo (list "fetch" "origin" branch)
           (lambda (_fetched fetch-output)
             (if (not (jira-todo--git-ok-p repo "show-ref" "--verify" "--quiet"
@@ -988,10 +995,16 @@ taken."
                   (t 'new))))))
 
 (defun jira-todo--worktree-configure-push (path branch)
-  "Make the first `git push' in PATH publish BRANCH as origin/BRANCH.
-Sets branch.BRANCH.pushRemote to origin, and turns on
-push.autoSetupRemote in the repository config unless it is already
-on (for example globally)."
+  "Make PATH's BRANCH track origin/BRANCH and publish there on push.
+Sets branch.BRANCH.remote to origin and branch.BRANCH.merge to
+refs/heads/BRANCH, branch.BRANCH.pushRemote to origin, and turns
+on push.autoSetupRemote in the repository config unless it is
+already on (for example globally), so the first `git push'
+creates origin/BRANCH with its tracking already in place."
+  (jira-todo--git-checked path "config"
+    (format "branch.%s.remote" branch) "origin")
+  (jira-todo--git-checked path "config"
+    (format "branch.%s.merge" branch) (concat "refs/heads/" branch))
   (jira-todo--git-checked path "config"
     (format "branch.%s.pushRemote" branch) "origin")
   (unless (equal (cdr (jira-todo--git path "config" "--type=bool" "--get"
@@ -1010,9 +1023,13 @@ PLAN comes from `jira-todo--worktree-plan'.  By action:
   new:    git fetch origin MAIN, then
           git worktree add --no-track -b BRANCH PATH origin/MAIN
 
-An existing branch is never re-created and gets no empty commit.  A
-new branch does not track origin/MAIN; it gets a push remote so the
-first `git push' creates origin/BRANCH and sets the upstream (see
+An existing branch is never re-created and gets no empty commit.
+An existing branch with no upstream whose origin counterpart is
+already known is set to track origin/BRANCH (local and reuse).
+A new branch does not track origin/MAIN; it is configured to
+track origin/BRANCH (tracking, push remote, and
+push.autoSetupRemote) so the first `git push' creates
+origin/BRANCH with tracking in place (see
 `jira-todo--worktree-configure-push'), and an empty commit with TITLE
 when TITLE is non-empty.  A failed fetch of MAIN is reported and the
 local origin/MAIN is used.  Parent directories are created as needed,
@@ -1041,14 +1058,17 @@ when non-nil, is called with OK and the worktree path."
             (lambda ()
               (funcall add (list path branch)
                 (lambda ()
+                  (git-tools--ensure-branch-tracks-origin repo branch)
                   (funcall done t "Worktree %s on existing branch %s (not created, no empty commit)"
                     (abbreviate-file-name path) branch))))))
     (pcase (plist-get plan :action)
       ('reuse
+        (git-tools--ensure-branch-tracks-origin repo branch)
         (funcall done t "Branch %s already exists and is checked out in %s"
           branch (abbreviate-file-name path)))
       ('local (funcall add-existing))
       ('remote
+        (git-tools--ensure-origin-fetch-refspec repo)
         (jira-todo--git-async repo (list "fetch" "origin" branch)
           (lambda (_fetched fetch-output)
             (cond
@@ -1065,6 +1085,7 @@ when non-nil, is called with OK and the worktree path."
                     (funcall done t "Worktree %s on existing branch %s tracking origin/%s (no empty commit)"
                       (abbreviate-file-name path) branch branch))))))))
       (_
+        (git-tools--ensure-origin-fetch-refspec repo)
         (jira-todo--git-async repo (list "fetch" "origin" main)
           (lambda (fetched fetch-output)
             (unless fetched
@@ -1398,7 +1419,11 @@ Git Directory is optional.  Resolution order:
   (jira-todo--heading-field "Branch" fields))
 
 (defun jira-todo--fetch-remote-branch (branch root)
-  "Fetch BRANCH from origin into ROOT.  Return non-nil on success."
+  "Fetch BRANCH from origin into ROOT.  Return non-nil on success.
+Ensures origin's fetch refspec first, so the fetch updates
+refs/remotes/origin/BRANCH that callers look up afterwards.
+This only fetches for revision lookup; it sets no branch upstream."
+  (git-tools--ensure-origin-fetch-refspec root)
   (let ((default-directory (file-name-as-directory root)))
     (zerop (call-process "git" nil nil nil "fetch" "origin" branch))))
 
@@ -2349,10 +2374,13 @@ review/pr-123 it is ~/review-dev/worktree/owner/repo/review-pr-123."
   "Reset the review worktree at PATH (on BRANCH) to PR-NUMBER's head.
 
 Discards local changes and untracked files, then moves BRANCH to the
-pull request's current head, mirroring `git-tools-review-start'."
+pull request's current head, mirroring `git-tools-review-start'.
+BRANCH deliberately gets no upstream: it mirrors
+pull/NUMBER/head, which is not a branch on origin."
   (jira-todo--git-checked path "reset" "--hard" "HEAD")
   (jira-todo--git-checked path "clean" "-fd")
   (jira-todo--git-checked path "checkout" "--force" branch)
+  (git-tools--ensure-origin-fetch-refspec path)
   (jira-todo--git-checked path "fetch" "origin" (format "pull/%s/head" pr-number))
   (jira-todo--git-checked path "reset" "--hard" "FETCH_HEAD"))
 
@@ -2366,7 +2394,9 @@ URL template and git-settings source (see
 from `pull/NUMBER/head' into the local branch
 `jira-todo--review-branch', which is then checked out in a worktree at
 `jira-todo-review-worktree-path'.  When that worktree already exists
-it is brought up to date instead of being re-created.  Signal a
+it is brought up to date instead of being re-created.  BRANCH
+deliberately gets no upstream: it mirrors pull/NUMBER/head, which
+is not a branch on origin.  Signal a
 `user-error' when the clone cannot be created or git fails."
   (let* ((review-repo (git-tools--ensure-review-repo-for owner repo source))
           (branch (jira-todo--review-branch pr-number))
@@ -2376,6 +2406,7 @@ it is brought up to date instead of being re-created.  Signal a
           (jira-todo--review-worktree-refresh path branch pr-number)
           (file-name-as-directory (expand-file-name path)))
       (jira-todo--git-checked review-repo "worktree" "prune")
+      (git-tools--ensure-origin-fetch-refspec review-repo)
       (jira-todo--git-checked review-repo "fetch" "--force" "origin"
         (format "pull/%s/head:%s" pr-number branch))
       (make-directory (file-name-directory path) t)
@@ -3340,6 +3371,179 @@ containing it."
                       (funcall in-dir-p (buffer-file-name)))
                  (funcall in-dir-p default-directory))
             (kill-buffer buf)))))))
+
+(defun jira-todo--refresh-one (dir branch)
+  "Pull DIR's checked-out branch to the latest origin/BRANCH.
+DIR is a git directory (a worktree root or any directory inside
+it).  BRANCH is the branch DIR is expected to have checked out,
+or nil to use whatever branch is checked out there.  Ensures
+BRANCH tracks origin/BRANCH first (fetching it) when it has no
+upstream, then pulls with `git pull --ff-only', so a refresh
+never merges or rewrites local commits.
+
+Return a plist that never signals: `:status' is `updated',
+`up-to-date' or `skipped'; `:dir' and `:branch' echo the
+resolution; `:commits', `:from' and `:to' are set when updated;
+`:reason' explains a skip (not a repository, TODO/git branch
+mismatch, detached HEAD, uncommitted tracked changes, tracking
+a non-origin upstream, no origin/BRANCH, or a failed
+fast-forward pull such as diverged branches)."
+  (let* ((dir (directory-file-name (expand-file-name dir)))
+         (skip (lambda (reason)
+                 (list :status 'skipped :dir dir :branch branch
+                   :reason reason))))
+    (cond
+      ((null (jira-todo--repo-main-worktree dir))
+       (funcall skip (format "%s is not in a git repository"
+                       (abbreviate-file-name dir))))
+      (t
+       (let* ((default-directory (file-name-as-directory dir))
+              (current (git-tools-current-branch-name dir))
+              (branch (or branch current))
+              (upstream (and branch
+                             (git-tools--branch-upstream-name branch)))
+              (origin-branch (and branch (format "origin/%s" branch)))
+              (status (jira-todo--git dir "status" "--porcelain"
+                             "--untracked-files=no")))
+         (cond
+           ((null branch)
+            (funcall skip (format "%s is on a detached HEAD"
+                            (abbreviate-file-name dir))))
+           ((and current (not (equal current branch)))
+            (funcall skip
+              (format "%s is on `%s', but the TODO names `%s'"
+                (abbreviate-file-name dir) current branch)))
+           ((and (zerop (car status))
+                 (not (string-empty-p (cdr status))))
+            (funcall skip
+              (format "uncommitted changes in %s; commit or stash first"
+                (abbreviate-file-name dir))))
+           ((and upstream (not (equal upstream origin-branch)))
+            (funcall skip
+              (format "`%s' tracks `%s', not `%s'; retrack it with \
+`git-tools-set-upstream' first"
+                branch upstream origin-branch)))
+           ((not (git-tools--ensure-branch-tracks-origin dir branch t))
+            (funcall skip
+              (format "no `%s' to pull (no origin remote, or the \
+branch is not pushed yet)"
+                origin-branch)))
+           (t
+            (let* ((old (cdr (jira-todo--git dir "rev-parse" "HEAD")))
+                   (pull (jira-todo--git-output
+                           dir "pull" "--ff-only" "origin" branch)))
+              (if (not (zerop (car pull)))
+                  (funcall skip
+                    (format "`git pull --ff-only origin %s' failed \
+in %s: %s"
+                      branch (abbreviate-file-name dir) (cdr pull)))
+                (let ((new (cdr (jira-todo--git dir "rev-parse" "HEAD"))))
+                  (if (equal old new)
+                      (list :status 'up-to-date :dir dir :branch branch)
+                    (list :status 'updated :dir dir :branch branch
+                      :from old :to new
+                      :commits (string-to-number
+                                 (cdr (jira-todo--git
+                                        dir "rev-list" "--count"
+                                        (format "%s..%s" old new))))))))))))))))
+
+;;;###autoload
+(defun jira-todo-refresh (&optional all)
+  "Pull the latest origin code into the current TODO's Git Directory.
+Point must be in an `org-mode' TODO with a Git Directory field.
+The branch pulled is the TODO's Branch field (verified against
+the branch actually checked out in Git Directory), or the
+checked-out branch when the TODO has no Branch field.  The
+branch is first set up to track origin/BRANCH when it has no
+upstream (see `git-tools--ensure-branch-tracks-origin'), then
+updated with `git pull --ff-only origin BRANCH'.  Signal a
+`user-error' when there is no Git Directory field, the directory
+is not a git repository, the TODO and git disagree about the
+branch, the tree has uncommitted tracked changes, the branch
+tracks a non-origin upstream, there is no origin/BRANCH to pull,
+or the fast-forward pull is refused (e.g. diverged branches).
+
+With prefix argument ALL, refresh every TODO heading in the
+buffer that has a Git Directory field (DONE and plain headings
+are ignored), deduplicating repeated Git Directory/Branch
+pairs.  Per-TODO failures are messaged instead of signaling,
+and a summary line reports updated/up-to-date/skipped counts."
+  (interactive "P")
+  (unless (derived-mode-p 'org-mode)
+    (user-error "Must be called from an org-mode TODO"))
+  (if all
+      (let* ((targets nil)
+             (seen (make-hash-table :test #'equal)))
+        (save-excursion
+          (goto-char (point-min))
+          (while (re-search-forward "^\\*+ " nil t)
+            ;; org-heading-components, not org-get-todo-keyword:
+            ;; the latter relies on font-lock text properties.
+            (when (let ((kw (ignore-errors
+                              (save-excursion (beginning-of-line)
+                                (nth 2 (org-heading-components))))))
+                    (and kw (not (member kw org-done-keywords))))
+              (let* ((fields (ignore-errors (jira-todo--heading-fields)))
+                     (dir-field (and fields (jira-todo--heading-field
+                                              "Git Directory" fields)))
+                     (branch (and fields (jira-todo--heading-field
+                                           "Branch" fields))))
+                (when dir-field
+                  (let* ((dir (directory-file-name
+                                (expand-file-name dir-field)))
+                         (key (cons dir branch)))
+                    (unless (gethash key seen)
+                      (puthash key t seen)
+                      (push key targets))))))))
+        (unless targets
+          (user-error "No TODO with a Git Directory field in this buffer"))
+        (let ((updated 0) (uptodate 0) (skipped 0))
+          (dolist (target (nreverse targets))
+            (let ((result (jira-todo--refresh-one (car target) (cdr target))))
+              (pcase (plist-get result :status)
+                ('updated
+                 (setq updated (1+ updated))
+                 (message
+                   "jira-todo-refresh: updated `%s' in %s (%s..%s, %s commit%s)"
+                   (plist-get result :branch)
+                   (abbreviate-file-name (plist-get result :dir))
+                   (substring (plist-get result :from) 0 7)
+                   (substring (plist-get result :to) 0 7)
+                   (plist-get result :commits)
+                   (if (= (plist-get result :commits) 1) "" "s")))
+                ('up-to-date (setq uptodate (1+ uptodate)))
+                (_ (setq skipped (1+ skipped))
+                   (message "jira-todo-refresh: skipped %s (%s)"
+                     (abbreviate-file-name (plist-get result :dir))
+                     (plist-get result :reason))))))
+          (message
+            "jira-todo-refresh: %d updated, %d up to date, %d skipped \
+(%d TODO git directories)"
+            updated uptodate skipped (length targets))))
+    (let* ((fields (jira-todo--heading-fields))
+           (branch (jira-todo--heading-field "Branch" fields))
+           (dir-field (jira-todo--heading-field "Git Directory" fields)))
+      (unless dir-field
+        (user-error "No Git Directory field in current TODO"))
+      (let ((result (jira-todo--refresh-one dir-field branch)))
+        (pcase (plist-get result :status)
+          ('updated
+           (message
+             "jira-todo-refresh: updated `%s' in %s (%s..%s, %s commit%s)"
+             (plist-get result :branch)
+             (abbreviate-file-name (plist-get result :dir))
+             (substring (plist-get result :from) 0 7)
+             (substring (plist-get result :to) 0 7)
+             (plist-get result :commits)
+             (if (= (plist-get result :commits) 1) "" "s")))
+          ('up-to-date
+           (message "jira-todo-refresh: `%s' in %s already up to date \
+with origin/%s"
+             (plist-get result :branch)
+             (abbreviate-file-name (plist-get result :dir))
+             (plist-get result :branch)))
+          (_ (user-error "jira-todo-refresh: %s"
+                 (plist-get result :reason))))))))
 
 ;;;###autoload
 (defun jira-todo-delete-worktree-branch (&optional force force-branch)

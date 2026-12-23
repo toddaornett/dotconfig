@@ -358,7 +358,10 @@ non-nil after creating and checking out BRANCH.
 
 Signal a `user-error' if the repository has uncommitted or
 unstaged changes.  Otherwise, update the local main branch
-from \"origin\", create BRANCH from it, and check out BRANCH."
+from \"origin\", create BRANCH from it, and check out BRANCH.
+MAIN is set to track origin/MAIN first when it had no upstream,
+and the new BRANCH is configured to track origin/BRANCH once
+pushed (not origin/MAIN it was created from)."
   (interactive "sBranch name: ")
   (let* ((default-directory (git-tools--ensure-project-directory dir))
           (requested branch)
@@ -380,11 +383,20 @@ from \"origin\", create BRANCH from it, and check out BRANCH."
         (user-error
           "Repository is not clean; commit or stash changes first"))
       (t
+        ;; Track origin/MAIN before pulling, so a repo whose main
+        ;; branch never tracked origin still updates (and keeps
+        ;; tracking origin afterwards).
+        (git-tools--ensure-branch-tracks-origin
+          default-directory main-branch t)
         (if (equal (magit-get-current-branch) main-branch)
           (magit-run-git "pull" "origin" main-branch)
           (magit-run-git "fetch" "origin"
             (format "%s:%s" main-branch main-branch)))
         (magit-run-git "checkout" "-b" branch main-branch)
+        ;; The new branch tracks its own future origin/BRANCH,
+        ;; not origin/MAIN it was created from.
+        (git-tools--configure-new-branch-origin-tracking
+          default-directory branch)
         (message "Created and checked out `%s' from `%s'"
           branch main-branch)
         t))))
@@ -623,7 +635,9 @@ with non-main branches.  Displays results in a new buffer."
 (defun git-tools-pull-all-main (root-dir &optional force-pull)
   "Iterate through all subdirectories in ROOT-DIR and pull.
 With prefix argument FORCE-PULL, pull even if there are unstaged changes.
-Skips non-Git directories and symbolic links."
+Skips non-Git directories and symbolic links.  A main branch with
+no upstream is first set to track origin/MAIN (fetching it) and
+then pulled; only a repo with no origin/MAIN is skipped."
   (interactive "DDirectory: ~/Projects \nP")
   (let ((default-directory root-dir)
          (error-count 0)
@@ -646,7 +660,11 @@ Skips non-Git directories and symbolic links."
                       (push dir skipped-repos))
                     (unless (string-equal (magit-get-current-branch) main-branch)
                       (magit-run-git "checkout" main-branch))
-                    (if (magit-get-upstream-branch)
+                    ;; Set up tracking instead of skipping a repo
+                    ;; whose main branch never tracked origin.
+                    (git-tools--ensure-branch-tracks-origin
+                      dir main-branch t)
+                    (if (git-tools--branch-upstream-name main-branch)
                       (progn
                         (magit-run-git "pull")
                         (message "Successfully pulled %s in %s" main-branch dir)
@@ -739,7 +757,12 @@ Return t if any changes made, nil otherwise."
         (let ((process-buffer (magit-process-buffer)))
           (unless (string= (magit-get-current-branch) git-main-branch)
             (magit-run-git "checkout" git-main-branch))
-          (let ((upstream (magit-get-upstream-branch)))
+          ;; Track origin/MAIN before pulling when MAIN had no
+          ;; upstream, so the pull below is not silently skipped.
+          (git-tools--ensure-branch-tracks-origin
+            project-root git-main-branch t)
+          (let ((upstream (git-tools--branch-upstream-name
+                            git-main-branch)))
             (when upstream
               (magit-run-git "pull" "origin" git-main-branch)))
           (when (and process-buffer (buffer-live-p process-buffer))
@@ -756,11 +779,17 @@ Return t if any changes made, nil otherwise."
 
     ;; update branch and commit
     (if updates-made
-      (let ((process-buffer (magit-process-buffer)))
-        (unless (magit-branch-p target-branch)
+      (let ((process-buffer (magit-process-buffer))
+            (new-branch (not (magit-branch-p target-branch))))
+        (when new-branch
           (magit-run-git "branch" target-branch git-main-branch))
         (unless (string-equal-ignore-case (magit-get-current-branch) target-branch)
           (magit-run-git "checkout" target-branch))
+        (if new-branch
+            (git-tools--configure-new-branch-origin-tracking
+              project-root target-branch)
+          (git-tools--ensure-branch-tracks-origin
+            project-root target-branch))
         (let ((commit-message (format "build(config): update %s\n\nset %s to %s" variable variable value)))
           (condition-case err
             (progn
@@ -1470,6 +1499,10 @@ Interactively, prompt for SOURCE."
           (when (magit-git-success "config" "--local" "--add"
                   (car pair) (cdr pair))
             (setq count (1+ count))))
+        ;; A copied remote.origin.* set may still lack the fetch
+        ;; refspec `git fetch origin BRANCH' needs to update
+        ;; refs/remotes/origin/BRANCH.
+        (git-tools--ensure-origin-fetch-refspec dest-root)
         ;; Make `user-full-name'/`user-mail-address' pick up the change.
         (clrhash git-tools-git-identity-cache)
         (git-tools-set-user-from-git-or-default)
@@ -1527,13 +1560,141 @@ https://github.com/OWNER/REPO.git."
       (git-tools--rewrite-origin-url url repo))
     (format "https://github.com/%s/%s.git" owner repo)))
 
+(defun git-tools--ensure-origin-fetch-refspec (&optional dir remote)
+  "Ensure REMOTE (default \"origin\") in DIR has the standard fetch refspec.
+Adds `+refs/heads/*:refs/remotes/REMOTE/*' to `remote.REMOTE.fetch'
+when it is missing, so `git fetch REMOTE BRANCH' updates
+`refs/remotes/REMOTE/BRANCH' (without the refspec it only updates
+FETCH_HEAD).  Return non-nil when REMOTE exists in DIR and the
+refspec is present afterwards; nil when DIR has no such remote.
+Reads are uncached (`git-tools--git-output'), so a refspec just
+added is seen by the next caller."
+  (let* ((default-directory
+           (file-name-as-directory
+            (expand-file-name (or dir default-directory))))
+         (remote (or remote "origin"))
+         (fetch-key (format "remote.%s.fetch" remote))
+         (refspec (format "+refs/heads/*:refs/remotes/%s/*" remote)))
+    (when (zerop (car (git-tools--git-output
+                        "config" "--local" "--get"
+                        (format "remote.%s.url" remote))))
+      (let ((values (split-string
+                     (cdr (git-tools--git-output
+                           "config" "--local" "--get-all" fetch-key))
+                     "\n" t)))
+        (if (member refspec values)
+            t
+          (magit-git-success "config" "--local" "--add"
+            fetch-key refspec))))))
+
+(defun git-tools--branch-upstream-name (branch)
+  "Return BRANCH's upstream branch name in `default-directory', or nil.
+Derived uncached from `branch.BRANCH.remote' and
+`branch.BRANCH.merge': REMOTE/REMOTE-BRANCH, or REMOTE-BRANCH
+alone when REMOTE is \".\".  Unlike `magit-get-upstream-branch'
+this does not require the remote-tracking ref to exist, so it
+also reports tracking configured for a not-yet-pushed branch."
+  (let* ((remote (cdr (git-tools--git-output
+                       "config" "--local" "--get"
+                       (format "branch.%s.remote" branch))))
+         (merge (cdr (git-tools--git-output
+                      "config" "--local" "--get"
+                      (format "branch.%s.merge" branch)))))
+    (when (and (not (string-empty-p remote))
+               (not (string-empty-p merge)))
+      (let ((short (string-remove-prefix "refs/heads/" merge)))
+        (if (string= remote ".") short (format "%s/%s" remote short))))))
+
+(defun git-tools--ref-exists-p (ref)
+  "Return non-nil when REF resolves in `default-directory'."
+  (zerop (car (git-tools--git-output
+               "rev-parse" "--verify" "--quiet" ref))))
+
+(defun git-tools--set-branch-tracking-to-origin
+    (dir branch &optional remote-branch remote)
+  "Point BRANCH in DIR at REMOTE/REMOTE-BRANCH, tracking origin by default.
+REMOTE defaults to \"origin\" and REMOTE-BRANCH to BRANCH.  Sets
+`branch.BRANCH.remote' to REMOTE and `branch.BRANCH.merge' to
+`refs/heads/REMOTE-BRANCH' directly, so it also works when the
+local branch or the remote-tracking ref does not exist yet (a new
+branch awaiting its first push).  Ensures REMOTE's fetch refspec
+first (see `git-tools--ensure-origin-fetch-refspec').  Return
+non-nil when REMOTE exists in DIR and both keys were set."
+  (let* ((default-directory
+           (file-name-as-directory (expand-file-name dir)))
+         (remote (or remote "origin"))
+         (remote-branch (or remote-branch branch)))
+    (when (git-tools--ensure-origin-fetch-refspec dir remote)
+      (and (magit-git-success "config" "--local"
+             (format "branch.%s.remote" branch) remote)
+           (magit-git-success "config" "--local"
+             (format "branch.%s.merge" branch)
+             (format "refs/heads/%s" remote-branch))
+           t))))
+
+(defun git-tools--ensure-branch-tracks-origin
+    (dir branch &optional fetch remote)
+  "Make BRANCH in DIR track REMOTE/BRANCH (REMOTE defaults to \"origin\").
+Only fills in missing tracking: a BRANCH that already has an
+upstream on any remote is left alone.  When FETCH is non-nil and
+`refs/remotes/REMOTE/BRANCH' is missing, fetch BRANCH from REMOTE
+first so the remote-tracking ref exists.  Return non-nil when
+BRANCH tracks REMOTE/BRANCH afterwards, nil otherwise (no REMOTE,
+no remote-tracking ref, or an upstream on another remote/branch)."
+  (let* ((default-directory
+           (file-name-as-directory (expand-file-name dir)))
+         (remote (or remote "origin"))
+         (upstream (format "%s/%s" remote branch))
+         ;; Uncached read: reflects tracking just set up by an
+         ;; earlier call in this same command.
+         (current (git-tools--branch-upstream-name branch)))
+    (when (git-tools--ensure-origin-fetch-refspec dir remote)
+      (cond
+        (current (equal current upstream))
+        ((or (git-tools--ref-exists-p (format "refs/remotes/%s" upstream))
+             (and fetch
+                  (magit-git-success "fetch" remote branch)
+                  (git-tools--ref-exists-p
+                    (format "refs/remotes/%s" upstream))))
+         (magit-git-success "branch"
+           (format "--set-upstream-to=%s" upstream) branch))
+        (t nil)))))
+
+(defun git-tools--configure-new-branch-origin-tracking
+    (dir branch &optional remote)
+  "Set up BRANCH in DIR to track its REMOTE counterpart once pushed.
+REMOTE defaults to \"origin\".  Sets `branch.BRANCH.remote' and
+`branch.BRANCH.merge' to REMOTE and `refs/heads/BRANCH', sets
+`branch.BRANCH.pushRemote' to REMOTE, and turns on
+`push.autoSetupRemote' unless it is already on.  Use for a branch
+just created from a remote branch (e.g. origin/main): it must not
+track the branch it was created from, only its own future
+origin/BRANCH.  Return non-nil when REMOTE exists in DIR."
+  (let* ((default-directory
+           (file-name-as-directory (expand-file-name dir)))
+         (remote (or remote "origin")))
+    (when (git-tools--set-branch-tracking-to-origin
+            dir branch branch remote)
+      (magit-git-success "config" "--local"
+        (format "branch.%s.pushRemote" branch) remote)
+      (unless (equal (cdr (git-tools--git-output
+                           "config" "--type=bool" "--get"
+                           "push.autoSetupRemote"))
+                "true")
+        (magit-git-success "config" "--local"
+          "push.autoSetupRemote" "true"))
+      t)))
+
 (defun git-tools--clone-review-repo (url dest &optional source)
   "Clone URL into DEST and copy SOURCE git settings when present.
 
 DEST's parent directories are created as needed.  SOURCE is an
 optional local repository; when it is a git repository, copy its
 project/user git settings into DEST after the clone (see
-`git-tools--copy-review-repo-settings').  Return DEST as a
+`git-tools--copy-review-repo-settings').  The clone's checked-out
+branch is set to track origin, with origin's fetch refspec ensured
+(see `git-tools--set-branch-tracking-to-origin'), so the clone can
+pull even when cloned with unusual options.  Return DEST as a
 directory name.  Signal a `user-error' when the clone fails."
   (make-directory (file-name-directory dest) t)
   (message "git-tools-review: cloning %s into %s" url dest)
@@ -1543,6 +1704,12 @@ directory name.  Signal a `user-error' when the clone fails."
         (git-tools--copy-review-repo-settings source dest)
         (message "git-tools-review: copied project git settings into %s"
           dest))
+      (when-let* ((branch (let* ((default-directory
+                                   (file-name-as-directory dest))
+                                  (out (cdr (git-tools--git-output
+                                              "branch" "--show-current"))))
+                             (unless (string-empty-p out) out))))
+        (git-tools--set-branch-tracking-to-origin dest branch))
       (file-name-as-directory dest))
     (ignore-errors (delete-directory dest t))
     (user-error "The git clone failed: %s" url)))
@@ -1563,6 +1730,14 @@ git repository, or when cloning fails."
                 (git-tools-review-repo-path owner repo))))
     (cond
       ((git-tools--git-repo-p (file-name-as-directory dest))
+        ;; Fill in missing origin tracking for the checked-out
+        ;; branch; no fetch here, this is only a path lookup.
+        (when-let* ((branch (let* ((default-directory
+                                     (file-name-as-directory dest))
+                                    (out (cdr (git-tools--git-output
+                                                "branch" "--show-current"))))
+                               (unless (string-empty-p out) out))))
+          (git-tools--ensure-branch-tracks-origin dest branch))
         (file-name-as-directory dest))
       ((file-exists-p dest)
         (user-error "Review path exists but is not a git repository: %s"
@@ -1870,11 +2045,14 @@ In that clone:
 1. Clean the working tree (`git reset --hard' + `git clean -fd',
    discarding local changes and untracked files).
 2. Check out the main branch, per `git-tools-main-branch-name'.
-3. Pull the latest changes from origin.
+3. Pull the latest changes from origin, first setting MAIN up
+   to track origin/MAIN when it had no upstream.
 4. Fetch that PR from origin and check it out into a local branch
    using the PR's actual head branch name (looked up via `gh' or the
    GitHub API), falling back to `review/pr-NUMBER' if that lookup
-   fails.
+   fails.  When the head branch is on origin, the local branch
+   tracks origin/HEAD-BRANCH; a fork head (and the fallback) has
+   no origin counterpart to track.
 5. Add prompt to the kill ring."
   (interactive)
   (let* ((pr-url (git-tools--github-pr-url-from-clipboard-or-prompt))
@@ -1898,20 +2076,30 @@ In that clone:
     ;; 2. Switch to the main/master branch.
     (unless (string= (magit-get-current-branch) main-branch)
       (magit-run-git "checkout" main-branch))
-    ;; 3. Pull the latest from origin.
-    (if (magit-get-upstream-branch)
+    ;; 3. Pull the latest from origin, first setting MAIN up to
+    ;; track origin/MAIN when it had no upstream.
+    (git-tools--ensure-branch-tracks-origin
+      default-directory main-branch t)
+    (if (git-tools--branch-upstream-name main-branch)
       (magit-run-git "pull" "origin" main-branch)
       (magit-run-git "fetch" "origin" (format "%s:%s" main-branch main-branch)))
     ;; 4. Fetch and check out the PR, using its real branch name if we can find it.
-    (let* ((review-branch
-             (or (git-tools--pr-head-branch default-directory pr-number)
-               (format "review/pr-%s" pr-number)))
+    (let* ((head-branch (git-tools--pr-head-branch
+                          default-directory pr-number))
+            (review-branch
+             (or head-branch (format "review/pr-%s" pr-number)))
             (output (git-tools-review-prompt
                       default-directory review-branch pr-url
                       (git-tools-main-branch-name default-directory))))
+      (git-tools--ensure-origin-fetch-refspec default-directory)
       (magit-run-git "fetch" "origin"
         (format "pull/%s/head:%s" pr-number review-branch))
       (magit-run-git "checkout" review-branch)
+      ;; A same-repo PR's head branch exists on origin, so track
+      ;; it; a fork PR's head has no origin ref to track.
+      (when head-branch
+        (git-tools--ensure-branch-tracks-origin
+          default-directory review-branch t))
       (kill-new output)
       (message "git-tools-review: checked out PR #%s as `%s' in %s"
         pr-number review-branch default-directory)
@@ -2223,7 +2411,10 @@ prefix argument, the current buffer's repository is used."
     (if (equal current upstream)
       (message "Branch `%s' already tracks `%s'" branch upstream)
       ;; Refresh the remote-tracking ref; failure just means the
-      ;; branch is not on the remote yet.
+      ;; branch is not on the remote yet.  Ensure the fetch
+      ;; refspec first, or the fetch would not update the
+      ;; remote-tracking ref this checks below.
+      (git-tools--ensure-origin-fetch-refspec root remote)
       (magit-git-success "fetch" remote branch)
       (cond
         ((magit-rev-verify (format "refs/remotes/%s" upstream))
@@ -2469,7 +2660,11 @@ the repository last worked in.
 If BRANCH exists locally, it is checked out in the new worktree.  If
 it only exists as origin/BRANCH, a local tracking branch is created.
 Otherwise a new branch is created from the main branch (preferring
-origin's copy, after a fetch).
+origin's copy, after a fetch).  A local BRANCH with no upstream is
+set to track origin/BRANCH when that remote-tracking ref is
+already known, and a new BRANCH is configured to track
+origin/BRANCH (not origin/MAIN) so its first push creates the
+remote branch with tracking in place.
 
 Signal a `user-error' when BRANCH is already checked out in another
 worktree, DIR exists and is not empty, or git fails.
@@ -2501,25 +2696,42 @@ Interactively, a prefix argument prompts for the worktree directory."
                    (null (directory-files dest nil "\\`[^.]\\|\\`\\.[^.]" t)))))
       (user-error "Worktree path exists and is not empty: %s" dest))
     (make-directory (file-name-directory dest) t)
-    (let* ((args
+    (let* ((action (cond ((magit-branch-p branch) 'local)
+                           ((magit-branch-p (concat "origin/" branch))
+                            'remote)
+                           (t 'new)))
+            (args
              (cond
-               ((magit-branch-p branch)
+               ((eq action 'local)
                  (list "worktree" "add" dest branch))
-               ((magit-branch-p (concat "origin/" branch))
+               ((eq action 'remote)
                  (list "worktree" "add" "--track" "-b" branch dest
                    (concat "origin/" branch)))
                (t
                  (let ((main (or (git-tools-main-branch-name root)
                                (user-error
                                  "Could not determine main branch for %s" root))))
+                   (git-tools--ensure-origin-fetch-refspec root)
                    (magit-git-success "fetch" "origin")
-                   (list "worktree" "add" "-b" branch dest
+                   ;; --no-track: a new branch must not inherit
+                   ;; tracking of origin/MAIN; it is configured
+                   ;; below to track origin/BRANCH instead.
+                   (list "worktree" "add" "--no-track" "-b" branch dest
                      (if (magit-branch-p (concat "origin/" main))
                        (concat "origin/" main)
                        main))))))
             (result (apply #'git-tools--git-output args)))
       (unless (zerop (car result))
         (user-error "Add git worktree failed: %s" (cdr result)))
+      (pcase action
+        ('local
+         ;; Track origin/BRANCH when already known locally and
+         ;; BRANCH had no upstream; no fetch on this path.
+         (git-tools--ensure-branch-tracks-origin root branch))
+        ('remote
+         (git-tools--ensure-branch-tracks-origin root branch))
+        ('new
+         (git-tools--configure-new-branch-origin-tracking dest branch)))
       (when (and git-tools-worktree-init-submodules
               (git-tools--worktree-has-submodules-p dest))
         (let* ((default-directory (file-name-as-directory dest))
