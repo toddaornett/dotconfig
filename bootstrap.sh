@@ -1776,6 +1776,67 @@ else
 fi
 
 #################################
+# Keep Spotlight out of build churn (macOS)
+#################################
+# A .metadata_never_index file in a directory tells Spotlight/mds never to
+# index that tree. These roots hold only caches, VM disks, or toolchain and
+# module downloads — nothing anyone finds via Spotlight search — but they
+# churn constantly (Colima, Bazel, Cargo, Go builds), which keeps fseventsd
+# and mds_stores pegged. Excluding them cuts indexer load without hiding
+# anything worth searching. Absent dirs are skipped, so this is a no-op for
+# tools a machine does not have. Company-specific repos are deliberately not
+# listed here; their markers are placed per machine.
+echo "🔍 Excluding build churn from Spotlight (.metadata_never_index) ..."
+
+ensure_spotlight_never_index() {
+  [[ "$(uname -s)" == Darwin ]] || return 0
+
+  local dir marker root
+  local dirs=(
+    "$HOME/.cache"                             # XDG cache: Bazel, uv, pip, Homebrew
+    "$HOME/Library/Caches"                     # macOS app caches
+    "$HOME/.colima"                            # Colima VM disk + sockets
+    "$HOME/.orbstack"                          # OrbStack VM state
+    "$HOME/.docker"                            # Docker contexts/plugins
+    "$HOME/.cargo/registry" "$HOME/.cargo/git" # crate sources/cache
+    "$HOME/.rustup"                            # Rust toolchains
+    "$HOME/go/pkg/mod"                         # Go module cache
+    "$HOME/.npm"                               # npm cache/logs
+    "$HOME/.bun/install/cache"                 # Bun cache
+    "$HOME/.local/share/mise/installs"         # mise tool installs
+    "$HOME/.gradle/caches" "$HOME/.m2/repository"
+    "$HOME/.nuget/packages" # Java/.NET dependency caches
+    "$HOME/Library/Developer/Xcode/DerivedData"
+    "$HOME/Library/Developer/CoreSimulator" # Xcode build outputs/devices
+  )
+  for dir in "${dirs[@]}"; do
+    [ -d "$dir" ] || continue
+    marker="$dir/.metadata_never_index"
+    if [ ! -e "$marker" ]; then
+      touch "$marker"
+      echo "  .metadata_never_index: ${dir#"$HOME"/}"
+    fi
+  done
+
+  # Per-clone build outputs (Rust target/, JS node_modules/, ...) under the
+  # usual clone roots. Names only — no company-specific paths — so a machine
+  # picks up whatever checkouts exist by the time bootstrap runs.
+  for root in "$HOME/dev" "$HOME/Projects"; do
+    [ -d "$root" ] || continue
+    while IFS= read -r -d '' dir; do
+      marker="$dir/.metadata_never_index"
+      if [ ! -e "$marker" ]; then
+        touch "$marker"
+        echo "  .metadata_never_index: ${dir#"$HOME"/}"
+      fi
+    done < <(find "$root" -name .git -prune -o -type d \
+      \( -name target -o -name node_modules -o -name .next \
+      -o -name .turbo -o -name .parcel-cache \) -prune -print0 2>/dev/null)
+  done
+}
+ensure_spotlight_never_index
+
+#################################
 # Configure Boost / native build env
 #################################
 echo "🚀 Checking Boost cpp library configuration ..."
