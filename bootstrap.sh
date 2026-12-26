@@ -863,6 +863,32 @@ prune_stale_brew_opt_dirs() {
   done < <(find "$opt_root" -mindepth 1 -maxdepth 1 -type d -print0)
 }
 
+# AeroSpace runs as a long-lived server process. `brew bundle` can upgrade the
+# cask on disk while the old server stays in memory; after that the old server
+# stops picking up newly launched windows (e.g. Doom Emacs), so those windows are
+# never tiled until the app is restarted. Restart only when the running server's
+# version differs from the installed one.
+restart_stale_aerospace() {
+  command -v aerospace >/dev/null 2>&1 || return 0
+  local pid
+  pid="$(pgrep -f '/Applications/AeroSpace.app/Contents/MacOS/AeroSpace' | head -1 || true)"
+  [ -n "$pid" ] || return 0
+  local out cli server
+  out="$(aerospace --version 2>&1 || true)"
+  cli="$(printf '%s\n' "$out" | sed -n 's/^aerospace CLI client version: //p')"
+  server="$(printf '%s\n' "$out" | sed -n 's/^AeroSpace.app server version: //p')"
+  if [ -n "$cli" ] && [ -n "$server" ] && [ "$cli" = "$server" ]; then
+    return 0
+  fi
+  echo "🪟 Restarting AeroSpace (running ${server:-unknown}, installed ${cli:-unknown})..."
+  kill "$pid" 2>/dev/null || true
+  for _ in $(seq 1 10); do
+    pgrep -f '/Applications/AeroSpace.app/Contents/MacOS/AeroSpace' >/dev/null 2>&1 || break
+    sleep 0.3
+  done
+  open -a AeroSpace 2>/dev/null || true
+}
+
 echo "🧠 Bootstrapping system..."
 
 #################################
@@ -894,6 +920,7 @@ prune_stale_brew_opt_dirs
 echo "📦 Installing Homebrew packages..."
 # Allow emacs-plus link conflict — we force-link the desired keg immediately after
 brew bundle --file="./Brewfile" || true
+restart_stale_aerospace
 
 # rulesync ships a new release several times a day, so `brew bundle` would try to
 # upgrade it on every run. That upgrade is a large download (a ~12 MB bottle, or
